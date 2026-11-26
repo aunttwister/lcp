@@ -1460,8 +1460,12 @@ class CapabilityRouter:
         ordered by the §9 L3 TOTAL ORDER (``_l3_sort_key``): role, declared
         quality, balance, cost, then ``chain_index`` — the step's position in
         the static ``chain``, passed in as a map (or derived from the walk
-        order for direct callers). chain_index is the FINAL tiebreak, so the
-        order is total: no ties, no RNG, no dict-iteration dependence.
+        order for direct callers) — and finally the step's walk POSITION in
+        ``chain``. chain_index + walk position are the LAST tiebreak, so the
+        order is STRICTLY total: two distinct output rows never compare equal.
+        A duplicated identical step is ordered by its static walk position,
+        not by the order it happened to arrive in — no ties, no RNG, no
+        dict-iteration dependence.
 
         This is the SINGLE resolver shared by the prefer path and the scoring
         path — so both yield the same provider for the same target model.
@@ -1476,7 +1480,7 @@ class CapabilityRouter:
             chain_index = {}
             for i, s in enumerate(chain):
                 chain_index.setdefault((s.get("provider"), s.get("model")), i)
-        target_steps: list[tuple[int, dict]] = []
+        target_steps: list[tuple[tuple[int, int], dict]] = []
         seen_providers: set[str] = set()
         for pos, step in enumerate(chain):
             p = step["provider"]
@@ -1496,9 +1500,13 @@ class CapabilityRouter:
                     s["base_url"] = step["base_url"]
                 idx = chain_index.get((p, step["model"]),
                                       _CHAIN_INDEX_FALLBACK + pos)
-                target_steps.append((idx, s))
+                # ``(idx, pos)``: the walk position is the ULTIMATE tiebreak, so
+                # even a duplicated identical step gets a strictly greater key
+                # than its twin — the order is total, never decided by ingress
+                # order (invariant 1) or dict iteration.
+                target_steps.append(((idx, pos), s))
         target_tuples = {(s["provider"], s["model"]) for _, s in target_steps}
-        fallbacks: list[tuple[int, dict]] = []
+        fallbacks: list[tuple[tuple[int, int], dict]] = []
         for pos, s in enumerate(chain):
             if (s["provider"], s["model"]) in target_tuples:
                 continue
@@ -1511,7 +1519,7 @@ class CapabilityRouter:
                     continue
             idx = chain_index.get((s["provider"], s["model"]),
                                   _CHAIN_INDEX_FALLBACK + pos)
-            fallbacks.append((idx, dict(s)))
+            fallbacks.append(((idx, pos), dict(s)))
 
         def _key(pair):
             idx, s = pair
