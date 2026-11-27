@@ -1260,12 +1260,115 @@ class HealthEndpoints:
             f"lcp_token_warnings_total {verifier.stats['warnings']}",
         ]
 
+        # ── Risk-carrying state (CUR-284) ──────────────────────────────────────
+        # LCP does not alert (decision D-D, 2026-11-01) — it publishes. These are the
+        # series that map to real risk and that were previously readable only by curling
+        # /health or opening the alerts table. Every block is independently guarded so a
+        # failure in one adds nothing and never breaks the endpoint.
+        lines.extend(self._metrics_risk_lines())
+
+
         body = "\n".join(lines) + "\n"
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; version=0.0.4")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body.encode("utf-8"))
+
+    def _metrics_risk_lines(self) -> list[str]:
+        """Risk-carrying series for /metrics (CUR-284).
+
+        Each block is independently try/except'd: a broken source contributes no lines
+        rather than an exception, because a metrics endpoint that 500s is worse than one
+        missing a family — the scrape target drops to `down` and every rule built on it
+        silently stops evaluating.
+        """
+        from sqlalchemy import func
+        out: list[str] = []
+
+        # Alerts: what is open, by severity, and how old the oldest one is.
+        # The point is the AGE. Measured 2026-11-27: 922 alerts firing, 779 critical,
+        # oldest open since 2026-10-24 — a 34-day-old "critical" that nothing surfaced.
+        try:
+            from ..api.models import Alert as _Alert
+            with get_session(self.engine) as s:
+                rows = (
+                    s.query(_Alert.severity, func.count(_Alert.id))
+                    .filter(_Alert.status == "firing")
+                    .group_by(_Alert.severity)
+                    .all()
+                )
+                oldest = (
+                    s.query(_Alert.timestamp)
+                    .filter(_Alert.status == "firing")
+                    .order_by(_Alert.timestamp.asc())
+                    .first()
+                )
+            out.append("# HELP lcp_alerts_open Alerts currently in firing state")
+            out.append("# TYPE lcp_alerts_open gauge")
+            total_open = 0
+            for sev, cnt in rows:
+                sev = (sev or "unknown")
+                total_open += int(cnt or 0)
+                out.append('lcp_alerts_open{severity="%s"} %d' % (sev, int(cnt or 0)))
+            out.append('lcp_alerts_open{severity="all"} %d' % total_open)
+            out.append("# HELP lcp_alert_oldest_open_timestamp_seconds Firing time of the oldest still-firing alert (0 = none)")
+            out.append("# TYPE lcp_alert_oldest_open_timestamp_seconds gauge")
+            ts = 0.0
+            if oldest and oldest[0]:
+                try:
+                    from datetime import datetime as _dt
+                    ts = _dt.fromisoformat(str(oldest[0])).timestamp()
+                except Exception:
+                    ts = 0.0
+            out.append("lcp_alert_oldest_open_timestamp_seconds %.3f" % ts)
+        except Exception:
+            pass
+
+        # Breaker / provider health: the "6.5-hour wedged worker" class. One series per
+        # (provider, profile) so a single dead lane cannot hide inside a healthy total.
+        try:
+            from ..api.models import ProviderHealth as _PH
+            with get_session(self.engine) as s:
+                ph_rows = s.query(_PH).all()
+            out.append("# HELP lcp_breaker_open Provider circuit breaker is open (1) or closed (0)")
+            out.append("# TYPE lcp_breaker_open gauge")
+            out.append("# HELP lcp_consecutive_failures Consecutive failures recorded for the provider lane")
+            out.append("# TYPE lcp_consecutive_failures gauge")
+            for r in ph_rows:
+                prov = (r.provider or "unknown").replace('"', "")
+                prof = (r.profile or "").replace('"', "")
+                is_open = 1 if (r.status or "") in ("dead", "degraded") else 0
+                fails = int(r.consecutive_failures or 0)
+                lbl = '{provider="%s",profile="%s"}' % (prov, prof)
+                out.append("lcp_breaker_open%s %d" % (lbl, is_open))
+                out.append("lcp_consecutive_failures%s %d" % (lbl, fails))
+        except Exception:
+            pass
+
+        # Spend per profile — a gauge, not the monotonic global counter, so a rule can
+        # compare it to a ceiling. Recorded since the budgets table carries `profile`.
+        try:
+            with get_session(self.engine) as s:
+                spend = (
+                    s.query(RequestModel.profile, func.sum(RequestModel.cost))
+                    .group_by(RequestModel.profile)
+                    .all()
+                )
+            # counter, not gauge: monotonic within a DB lifetime (it only resets if the
+            # costs DB is rebuilt), so increase()/rate() give a real spend RATE per profile.
+            # That is what makes "one lane is eating the estate" visible without inventing
+            # an absolute ceiling — a share-of-spend rule needs no budget policy to be true.
+            out.append("# HELP lcp_spend_usd_total Cumulative spend in USD per profile")
+            out.append("# TYPE lcp_spend_usd_total counter")
+            for prof, amt in spend:
+                p = (prof or "unknown").replace('"', "")
+                out.append('lcp_spend_usd_total{profile="%s"} %.6f' % (p, float(amt or 0)))
+        except Exception:
+            pass
+
+        return out
+
 
     def _serve_export(self):
         """CSV export of cost data."""
