@@ -127,10 +127,34 @@ def _upstream_read_timeout(provider_cfg: dict | None = None,
     Clamped to a 30 s floor: below that, a legitimately slow generation would
     be killed mid-stream and the chain would fail over to a paid provider for a
     request that was working.
+
+    NOTE on the lookup: the ``provider_cfg`` handed to ``forward_request`` is a
+    CHAIN STEP (``{provider, model, base_url, first_byte_timeout}``) and does not
+    carry the provider's configured limits. Those live on the provider row, which
+    is why ``provider_stream_cap`` also reads ``config.providers[name]``. Looking
+    only at the step silently resolved every provider to the global default —
+    the setting saved, displayed and unit-tested correctly while never reaching
+    the wire. Check the step first (so a caller may override in flight), then the
+    provider row, then the global default.
     """
     candidates: list[Any] = []
     if isinstance(provider_cfg, dict):
         candidates.append(provider_cfg.get("read_timeout_s"))
+
+    provider_name = provider_cfg.get("provider") if isinstance(provider_cfg, dict) else None
+    provider_row = None
+    if provider_name:
+        try:
+            providers = getattr(config, "providers", None)
+            if providers is None and config is not None:
+                providers = (config.raw or {}).get("providers")
+            if isinstance(providers, dict):
+                provider_row = providers.get(provider_name)
+        except Exception:  # noqa: BLE001 — never break a request on config shape
+            provider_row = None
+    if isinstance(provider_row, dict):
+        candidates.append(provider_row.get("read_timeout_s"))
+
     section = getattr(config, "relay", None) if config is not None else None
     if not isinstance(section, dict) and config is not None:
         try:                                  # Config exposes raw sections too

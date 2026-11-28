@@ -49,6 +49,39 @@ def test_default_when_nothing_is_set():
     assert _upstream_read_timeout({}, _Cfg()) == _UPSTREAM_READ_TIMEOUT_DEFAULT
 
 
+def test_the_provider_row_is_read_when_the_step_does_not_carry_the_limit():
+    """THE regression this file exists for.
+
+    ``forward_request`` receives a CHAIN STEP — {provider, model, base_url,
+    first_byte_timeout} — which does not carry the provider's configured limits.
+    Those live on the provider row (``config.providers[name]``), which is why
+    ``provider_stream_cap`` also reads it there. A resolver that looked only at
+    the step returned the global default for EVERY provider: the setting saved,
+    displayed, and passed unit tests that handed it a dict directly, while never
+    reaching the wire. Proven the hard way — a black-hole provider with
+    read_timeout_s=45 sat silent for 200+ s in a live container.
+    """
+    cfg = _Cfg(relay={"upstream_read_timeout_s": 900},
+               providers={"blackhole": {"api_base": "http://bh/v1",
+                                        "read_timeout_s": 45}})
+    step = {"provider": "blackhole", "model": "sink", "base_url": "http://bh/v1"}
+    assert _upstream_read_timeout(step, cfg) == 45.0
+
+
+def test_an_explicit_step_value_still_wins_over_the_provider_row():
+    cfg = _Cfg(relay={"upstream_read_timeout_s": 900},
+               providers={"blackhole": {"read_timeout_s": 45}})
+    step = {"provider": "blackhole", "model": "sink", "read_timeout_s": 120}
+    assert _upstream_read_timeout(step, cfg) == 120.0
+
+
+def test_an_unknown_provider_falls_through_to_the_global_default():
+    cfg = _Cfg(relay={"upstream_read_timeout_s": 200},
+               providers={"blackhole": {"read_timeout_s": 45}})
+    step = {"provider": "not-configured", "model": "m"}
+    assert _upstream_read_timeout(step, cfg) == 200.0
+
+
 def test_global_setting_applies_when_the_provider_declares_nothing():
     cfg = _Cfg(relay={"upstream_read_timeout_s": 120})
     assert _upstream_read_timeout({"api_base": "https://x"}, cfg) == 120.0
