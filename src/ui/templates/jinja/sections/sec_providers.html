@@ -123,6 +123,18 @@
       <input class="form-input" type="password" id="provKeyVal" placeholder="sk-…" autocomplete="off">
     </div>
   </div>
+  <div class="form-row">
+    <div class="form-field">
+      <label class="form-label" for="provMaxStreams">Max concurrent streams <span style="font-weight:400;color:hsl(var(--muted-foreground))">(blank = unlimited)</span></label>
+      <input class="form-input" id="provMaxStreams" type="number" min="1" step="1" placeholder="e.g. 8" autocomplete="off">
+      <div class="form-help">How many requests this provider may serve at once, across every profile. Exceeding it is REFUSED with a fast 503, never queued. Leave blank unless the provider has a real ceiling.</div>
+    </div>
+    <div class="form-field">
+      <label class="form-label" for="provReadTimeout">Silence timeout, seconds <span style="font-weight:400;color:hsl(var(--muted-foreground))">(blank = Settings default)</span></label>
+      <input class="form-input" id="provReadTimeout" type="number" min="30" step="1" placeholder="900" autocomplete="off">
+      <div class="form-help">How long the relay waits with NO bytes at all before abandoning a step. Minimum 30. Generous values cost you a held slot when something hangs; tight values kill slow generations. Set per provider when they differ — a local cold start and a cloud API do.</div>
+    </div>
+  </div>
   <div class="form-field">
     <label class="form-label">Selected models</label>
     <div id="selectedModels" class="chip-row" style="max-width:none;min-height:1.5rem"></div>

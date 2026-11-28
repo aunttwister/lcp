@@ -87,6 +87,28 @@
   </div>
 </div>
 
+<h2 style="margin-top:2rem">Relay limits</h2>
+<p class="muted">
+  The default ceiling for how long the gateway waits on a provider with <b>no bytes at all</b>
+  before it gives up on that step and tries the next one. A provider can override it on its own
+  panel — a local cold start and a cloud API differ by orders of magnitude, so the default is a
+  floor, not a rule. Minimum 30 seconds: below that a legitimate slow answer is killed mid-stream
+  and the request fails over to a paid provider for no reason.
+</p>
+<div class="card" style="max-width:36rem">
+  <div class="form-field">
+    <label class="form-label" for="relayReadTimeout">Silence timeout, seconds</label>
+    <input class="form-input" id="relayReadTimeout" type="number" min="30" step="1"
+           style="max-width:10rem" autocomplete="off">
+    <div class="form-help" id="relayReadTimeoutHelp">Loading…</div>
+  </div>
+  <div class="pd-head-row" style="margin-top:0.25rem">
+    <button class="btn btn-primary btn-sm" id="relaySaveBtn">Save</button>
+    <span class="muted" id="relayStatus"></span>
+  </div>
+  <div class="form-help" id="relayOverrides" style="margin-top:0.5rem"></div>
+</div>
+
 <h2 style="margin-top:2rem">Routing sources</h2>
 <p class="muted">
   The two benchmarks LCP can route on. Each switch turns the source on for
@@ -290,6 +312,63 @@
       btn.disabled = false;
     });
   });
+})();
+
+// ── Relay limits (2026-11-28) ─────────────────────────────────────────────
+// Reads the effective value AND where it came from. "900 because nobody said
+// otherwise" and "900 because the compose file pinned it" behave differently the
+// moment this page is edited, so the card says which one you are looking at.
+(function () {
+  var input = document.getElementById('relayReadTimeout');
+  var help = document.getElementById('relayReadTimeoutHelp');
+  var overridesEl = document.getElementById('relayOverrides');
+  var btn = document.getElementById('relaySaveBtn');
+  var status = document.getElementById('relayStatus');
+  if (!input || !btn) return;
+
+  function describe(d) {
+    var src = d.source === 'settings' ? 'set here'
+            : d.source === 'env' ? 'pinned by LCP_UPSTREAM_READ_TIMEOUT in the container env'
+            : 'built-in default';
+    help.textContent = 'In effect: ' + d.effective_s + ' s (' + src + '). Minimum ' + d.min_s + ' s.';
+    var names = Object.keys(d.provider_overrides || {});
+    if (names.length) {
+      overridesEl.textContent = 'Providers overriding this: '
+        + names.map(function (n) { return n + ' = ' + d.provider_overrides[n] + ' s'; }).join(', ');
+    } else {
+      overridesEl.textContent = 'No provider has its own value — they all use the default above.';
+    }
+  }
+
+  function load() {
+    fetch('/api/settings/relay', {credentials: 'same-origin'})
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        input.value = d.upstream_read_timeout_s != null ? d.upstream_read_timeout_s : d.effective_s;
+        describe(d);
+      })
+      .catch(function () { help.textContent = 'Could not load the current value.'; });
+  }
+
+  btn.addEventListener('click', function () {
+    var v = parseFloat(input.value);
+    if (!isFinite(v) || v < 30) { status.textContent = 'Must be at least 30 seconds.'; return; }
+    btn.disabled = true; status.textContent = 'Saving...';
+    fetch('/api/settings/relay', {
+      method: 'POST', credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({upstream_read_timeout_s: v})
+    }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
+      .then(function (res) {
+        if (!res.ok) { status.textContent = res.data.error || 'Save failed.'; return; }
+        status.textContent = 'Saved — new steps use it immediately.';
+        load();
+      })
+      .catch(function () { status.textContent = 'Save failed.'; })
+      .finally(function () { btn.disabled = false; });
+  });
+
+  load();
 })();
 
 // Model-intelligence JS moved to the Models page (2026-11-15).

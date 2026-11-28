@@ -300,6 +300,19 @@ SEED_CONFIG: dict[str, Any] = {
         "enabled": True,
         "model": None,
     },
+    # ── Relay ────────────────────────────────────────────────────────────
+    # Global DEFAULTS for the streaming relay. A provider may override either
+    # value with its own ``read_timeout_s`` / ``first_byte_timeout`` — see
+    # providers.<name>. These are the estate-wide defaults so a provider added
+    # tomorrow is bounded without anybody remembering to set one.
+    #
+    # ``upstream_read_timeout_s`` bounds a SILENCE on the wire (no bytes at all
+    # for that long). It is the ceiling a decode slot can be held by an upstream
+    # that never answers, so it is deliberately generous: measured cold prefill
+    # on the local engine reaches 112.9 s before the first token.
+    "relay": {
+        "upstream_read_timeout_s": 900,
+    },
     "plugins": {
         "memory": {
             "enabled": True,
@@ -330,7 +343,7 @@ REQUIRED_SECTIONS = ("server", "profiles", "providers", "pricing",
 ALL_SECTIONS = ("server", "profiles", "providers", "pricing",
                 "circuit_breaker", "retry", "database",
                 "dynamic_routing", "model_limits", "plugins",
-                "conversation_titling", "model_intel")
+                "conversation_titling", "model_intel", "relay")
 
 
 def _env_db_path() -> str:

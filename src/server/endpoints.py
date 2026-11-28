@@ -1524,6 +1524,13 @@ class ProviderEndpoints:
                 # an inferred/boot-backfilled answer is a name-derived shim.
                 "type_declared": bool(tstore and tstore.get(name)),
                 "has_api_key": bool(store and store.has(name)),
+                # Relay limits as DECLARED (null = not declared, inherit the
+                # global default). These MUST be in the payload: the edit form
+                # always sends the fields back, so a form that cannot see a
+                # stored ceiling would clear it on the next save — silently
+                # removing the engine's concurrency cap.
+                "max_streams": pdata.get("max_streams"),
+                "read_timeout_s": pdata.get("read_timeout_s"),
             }
         profile_chains = {}
         for pname, pcfg in cfg.profiles.items():
@@ -1616,6 +1623,19 @@ class ProviderEndpoints:
                 return
             if _ms > 0:
                 provider_data["max_streams"] = _ms
+        # Per-provider relay ceiling. Blank/absent on create means "inherit the
+        # global default from Settings", which is a different thing from an
+        # explicit 0 (unlimited) — so nothing is written for a blank field.
+        if body.get("read_timeout_s"):
+            try:
+                _rt = float(body["read_timeout_s"])
+            except (TypeError, ValueError):
+                self._send_json(
+                    {"error": "read_timeout_s must be a number of seconds >= 30 (or null to clear)"},
+                    400)
+                return
+            if _rt > 0:
+                provider_data["read_timeout_s"] = max(_rt, 30.0)
         cfg.raw.setdefault("providers", {})[name] = provider_data
         cfg.save()
         # The type is a HARD value in the provider_types table (alembic 029),
@@ -1709,6 +1729,26 @@ class ProviderEndpoints:
                     pdata.pop("max_streams", None)
                 else:
                     pdata["max_streams"] = val
+        if "read_timeout_s" in body:
+            # Per-provider silence ceiling for the relay. null/""/0 CLEARS the
+            # override so the provider falls back to the global default in the
+            # Settings page — never to "unbounded", because an unbounded step can
+            # hold a decode slot for as long as the TCP stack allows.
+            raw_rt = body["read_timeout_s"]
+            if raw_rt in (None, "", 0, "0"):
+                pdata.pop("read_timeout_s", None)
+            else:
+                try:
+                    val_rt = float(raw_rt)
+                except (TypeError, ValueError):
+                    self._send_json(
+                        {"error": "read_timeout_s must be a number of seconds >= 30 (or null to clear)"},
+                        400)
+                    return
+                if val_rt <= 0:
+                    pdata.pop("read_timeout_s", None)
+                else:
+                    pdata["read_timeout_s"] = max(val_rt, 30.0)
         cfg.save()
         # Best-effort: refresh the models' served context windows.
         _auto_learn_model_contexts(cfg, name, pdata.get("api_base", ""))
@@ -3197,6 +3237,96 @@ class SettingsEndpoints:
             "ok": True, "provider": provider, "ttl_minutes": ttl,
             "per_provider_ttl": settings.ttl_overrides(),
         })
+
+    def _serve_relay_settings_api(self):
+        """GET /api/settings/relay — the estate-wide relay defaults.
+
+        ``upstream_read_timeout_s`` is what a provider that declares no
+        ``read_timeout_s`` gets. ``source`` says where the effective value came
+        from, because "900 because nobody said otherwise" and "900 because the
+        compose file pinned it" look identical in the UI and behave differently
+        the moment somebody edits this page.
+        """
+        import os as _os
+        from ..api.request_pipeline import _upstream_read_timeout
+        section = getattr(self.config, "relay", None)
+        if not isinstance(section, dict):
+            section = (getattr(self.config, "raw", {}) or {}).get("relay") or {}
+        stored = section.get("upstream_read_timeout_s")
+        # ``section`` comes from the seed when the DB has no row for it, so it
+        # always *looks* set. Ask the store directly: only a real row is an
+        # operator decision, and "set here" must never be shown for a default
+        # nobody chose — it would tell the operator their edit was applied when
+        # what they are reading is the shipped value.
+        db_stored = None
+        try:
+            store = getattr(self.config, "_store", None)
+            if store is not None:
+                db_section = store.get_config_section("relay", None)
+                if isinstance(db_section, dict):
+                    db_stored = db_section.get("upstream_read_timeout_s")
+        except Exception:  # noqa: BLE001 — the page must render, not 500
+            db_stored = None
+        env_raw = _os.environ.get("LCP_UPSTREAM_READ_TIMEOUT", "")
+        effective = _upstream_read_timeout({}, self.config)
+        if db_stored not in (None, "", 0, "0"):
+            source = "settings"
+        elif env_raw:
+            source = "env"
+        else:
+            source = "default"
+        overrides = {}
+        for pname, pdata in (getattr(self.config, "providers", {}) or {}).items():
+            if isinstance(pdata, dict) and pdata.get("read_timeout_s") not in (None, ""):
+                overrides[pname] = pdata.get("read_timeout_s")
+        self._send_json({
+            "upstream_read_timeout_s": stored if stored not in (None, "") else None,
+            "effective_s": effective,
+            "source": source,
+            "env_value": env_raw or None,
+            "provider_overrides": overrides,
+            "min_s": 30,
+        })
+
+    def _serve_relay_settings_update_api(self):
+        """POST /api/settings/relay — persist the global relay defaults."""
+        try:
+            body = self._read_body()
+        except Exception:
+            self._send_json({"error": "invalid JSON body"}, 400)
+            return
+        if "upstream_read_timeout_s" not in body:
+            self._send_json({"error": "upstream_read_timeout_s is required"}, 400)
+            return
+        raw = body["upstream_read_timeout_s"]
+        if raw in (None, "", 0, "0"):
+            self._send_json({"error": "upstream_read_timeout_s must be a number >= 30"}, 400)
+            return
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            self._send_json({"error": "upstream_read_timeout_s must be a number >= 30"}, 400)
+            return
+        if value < 30:
+            self._send_json(
+                {"error": "upstream_read_timeout_s must be at least 30 seconds — below that "
+                          "a legitimate slow generation is killed mid-stream and the chain "
+                          "fails over to a paid provider for a working request"}, 400)
+            return
+        section = getattr(self.config, "relay", None)
+        if not isinstance(section, dict):
+            section = {}
+        section = dict(section)
+        section["upstream_read_timeout_s"] = value
+        self.config.raw["relay"] = section
+        try:
+            self.config.relay = section
+        except Exception:  # noqa: BLE001 — some Config shapes expose read-only props
+            pass
+        self.config.save()
+        self._audit("settings.relay_update", upstream_read_timeout_s=value)
+        self._send_json({"ok": True, "upstream_read_timeout_s": value,
+                         "effective_s": value, "source": "settings"})
 
     def _serve_settings_refresh_api(self):
         """POST /api/settings/cache/refresh — enqueue a background re-scrape."""

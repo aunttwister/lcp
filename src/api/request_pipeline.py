@@ -109,18 +109,48 @@ def _needs_session_header(provider_name: str, base_url: str) -> bool:
             or provider_name.startswith("opencode"))
 
 
-def _upstream_read_timeout() -> float:
-    """Return the upstream relay read timeout (seconds).
+def _upstream_read_timeout(provider_cfg: dict | None = None,
+                           config: Any = None) -> float:
+    """Return the upstream relay read timeout (seconds) for one provider.
 
-    Reads ``LCP_UPSTREAM_READ_TIMEOUT`` from the environment; falls back to
-    900.0 when unset or invalid. Clamped to a sane lower bound.
+    Resolution order, most specific first:
+
+    1. ``providers.<name>.read_timeout_s`` — a provider's own ceiling. Cloud
+       APIs and a local box differ by orders of magnitude, so a single global
+       number is wrong for at least one of them.
+    2. ``relay.upstream_read_timeout_s`` — the estate-wide default (Settings
+       page). This is what bounds a provider nobody configured.
+    3. ``LCP_UPSTREAM_READ_TIMEOUT`` — kept so a deployment/compose file can
+       still pin the value without touching the DB.
+    4. 900 s.
+
+    Clamped to a 30 s floor: below that, a legitimately slow generation would
+    be killed mid-stream and the chain would fail over to a paid provider for a
+    request that was working.
     """
-    raw = os.environ.get(_UPSTREAM_READ_TIMEOUT_ENV, "")
-    try:
-        value = float(raw) if raw else _UPSTREAM_READ_TIMEOUT_DEFAULT
-    except (TypeError, ValueError):
-        value = _UPSTREAM_READ_TIMEOUT_DEFAULT
-    return max(value, 30.0)
+    candidates: list[Any] = []
+    if isinstance(provider_cfg, dict):
+        candidates.append(provider_cfg.get("read_timeout_s"))
+    section = getattr(config, "relay", None) if config is not None else None
+    if not isinstance(section, dict) and config is not None:
+        try:                                  # Config exposes raw sections too
+            section = (config.raw or {}).get("relay")
+        except Exception:  # noqa: BLE001 — never break a request on config shape
+            section = None
+    if isinstance(section, dict):
+        candidates.append(section.get("upstream_read_timeout_s"))
+    candidates.append(os.environ.get(_UPSTREAM_READ_TIMEOUT_ENV, ""))
+
+    for raw in candidates:
+        if raw in (None, "", 0, "0"):
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return max(value, 30.0)
+    return max(_UPSTREAM_READ_TIMEOUT_DEFAULT, 30.0)
 
 
 def _client_disconnect_watch_enabled() -> bool:
@@ -1077,7 +1107,7 @@ def forward_request(provider_cfg: dict, body: dict, config, session_id: str | No
             headers["Authorization"] = f"Bearer {api_key}"
 
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    _read_timeout = _upstream_read_timeout()
+    _read_timeout = _upstream_read_timeout(provider_cfg, config)
     # Per-step FIRST-BYTE budget (see first_byte_timeout). Streaming only: a step
     # that has produced nothing by the budget is abandoned so the chain can try
     # the next in line, while a step that DID start is relaxed to the full relay

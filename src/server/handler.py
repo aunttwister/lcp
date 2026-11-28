@@ -1385,6 +1385,8 @@ def _build_routes() -> RouteTable:
     # ── settings / routing ──
     t.get("api.settings", exact("/api/settings"),
           lambda h, p: h._serve_settings_api())
+    t.get("api.settings.relay", exact("/api/settings/relay"),
+          lambda h, p: h._serve_relay_settings_api())
     t.get("api.routing.status", exact("/api/routing/status"),
           lambda h, p: h._serve_routing_status_api())
     # Model-intel freshness polls (CUR model-intel redesign P1): audit is a
@@ -1597,6 +1599,8 @@ def _build_routes() -> RouteTable:
            lambda h, p: h._serve_settings_cache_clear())
     t.post("api.settings", exact("/api/settings"),
            lambda h, p: h._serve_settings_update_api())
+    t.post("api.settings.relay", exact("/api/settings/relay"),
+           lambda h, p: h._serve_relay_settings_update_api())
     t.post("api.settings.conversations", exact("/api/settings/conversations"),
            lambda h, p: h._serve_conversations_settings_update_api())
 

@@ -94,3 +94,73 @@ class TestProviderMaxStreamsApi:
         h = _H(body={"api_base": "http://new/v1"})
         h._serve_provider_update("sparks")
         assert "max_streams" not in h.config.raw["providers"]["sparks"]
+
+
+class TestProviderReadTimeoutApi:
+    """The relay's silence ceiling is per provider, set from the same panel that
+    owns api_base and models. A key only the DB can write is a deployment hack."""
+
+    def test_set_timeout(self):
+        h = _H(body={"read_timeout_s": 120})
+        h._serve_provider_update("sparks")
+        assert h._sent["status"] == 200, h._sent
+        assert h.config.raw["providers"]["sparks"]["read_timeout_s"] == 120.0
+        h.config.save.assert_called_once()
+
+    def test_fractional_seconds_are_accepted(self):
+        h = _H(body={"read_timeout_s": 90.5})
+        h._serve_provider_update("sparks")
+        assert h.config.raw["providers"]["sparks"]["read_timeout_s"] == 90.5
+
+    def test_below_the_floor_is_raised_not_rejected(self):
+        """A 5 s ceiling kills a working generation and fails over to a PAID
+        provider, so the floor is enforced rather than punished with a 400."""
+        h = _H(body={"read_timeout_s": 5})
+        h._serve_provider_update("sparks")
+        assert h.config.raw["providers"]["sparks"]["read_timeout_s"] == 30.0
+
+    def test_zero_or_null_clears_the_override(self):
+        """Cleared means 'inherit the global default' — NOT 'unbounded'."""
+        for blank in (0, None, "", "0"):
+            h = _H(body={"read_timeout_s": blank})
+            h.config.raw["providers"]["sparks"]["read_timeout_s"] = 120
+            h._serve_provider_update("sparks")
+            assert "read_timeout_s" not in h.config.raw["providers"]["sparks"], blank
+
+    def test_garbage_is_rejected_and_not_written(self):
+        h = _H(body={"read_timeout_s": "soon"})
+        h._serve_provider_update("sparks")
+        assert h._sent["status"] == 400
+        assert "read_timeout_s" not in h.config.raw["providers"]["sparks"]
+        h.config.save.assert_not_called()
+
+    def test_absent_field_leaves_no_key(self):
+        h = _H(body={"api_base": "http://new/v1"})
+        h._serve_provider_update("sparks")
+        assert "read_timeout_s" not in h.config.raw["providers"]["sparks"]
+
+
+class TestProviderListExposesTheLimits:
+    """The list payload is what the edit form pre-fills from, and the form always
+    posts the fields back. If the list omits a declared ceiling, opening a
+    provider to change its model list sends blank and CLEARS the cap."""
+
+    def test_list_includes_declared_values(self):
+        h = _H(path="/api/providers", method="GET")
+        h.config.providers = {"sparks": {"api_base": "http://s/v1", "models": ["m"],
+                                         "max_streams": 8, "read_timeout_s": 120}}
+        with patch("src.server.endpoints._resolved_provider_type", return_value="local"), \
+             patch("src.server.endpoints._credential_store_for", return_value=None):
+            h._serve_providers_list()
+        p = h._sent["data"]["providers"]["sparks"]
+        assert p["max_streams"] == 8
+        assert p["read_timeout_s"] == 120
+
+    def test_list_reports_undeclared_as_null(self):
+        h = _H(path="/api/providers", method="GET")
+        with patch("src.server.endpoints._resolved_provider_type", return_value="local"), \
+             patch("src.server.endpoints._credential_store_for", return_value=None):
+            h._serve_providers_list()
+        p = h._sent["data"]["providers"]["sparks"]
+        assert p["max_streams"] is None
+        assert p["read_timeout_s"] is None
