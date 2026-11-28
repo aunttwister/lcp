@@ -147,10 +147,21 @@ class AlertManager:
             now = time.time()
             last = self._last_fire.get(dedup_key, 0)
             if now - last < self._cooldown_seconds:
+                # Still inside the cooldown. For a provider key this is not a
+                # duplicate to drop — it is another route tripping on an outage
+                # that is already open, so fold its profile into the live row.
+                refreshed = self._refresh_existing(dedup_key, message, metadata)
+                if refreshed is not None:
+                    return refreshed
                 logger.debug("alert_suppressed", rule=rule, dedup_key=dedup_key,
                              cooldown_remaining=int(self._cooldown_seconds - (now - last)))
                 return None
             self._last_fire[dedup_key] = now
+        else:
+            refreshed = self._refresh_existing(
+                f"{rule}:{title}", message, metadata)
+            if refreshed is not None:
+                return refreshed
 
         timestamp = datetime.now(timezone.utc).isoformat()
         alert = {
@@ -180,7 +191,15 @@ class AlertManager:
         return alert
 
     def resolve(self, dedup_key: str) -> bool:
-        """Resolve an active alert."""
+        """Resolve an active alert.
+
+        Updates EVERY still-firing row sharing ``dedup_key``, not just the first.
+        Provider alerts are deliberately deduped down to one row per
+        ``(provider, base_url, status)``, so without this a historical row that
+        predates the deduping (or a duplicate written before the cooldown
+        applied) would stay ``status='firing'`` forever and keep the alert list
+        lying about the current state.
+        """
         now = datetime.now(timezone.utc).isoformat()
         found = dedup_key in self._active_alerts
         if found:
@@ -191,22 +210,73 @@ class AlertManager:
         if self._engine is not None:
             try:
                 with get_session(self._engine) as session:
-                    db_alert = session.query(Alert).filter(Alert.dedup_key == dedup_key).first()
-                    if db_alert:
-                        db_alert.status = "resolved"
-                        db_alert.resolved_at = now
+                    db_alerts = (
+                        session.query(Alert)
+                        .filter(Alert.dedup_key == dedup_key)
+                        .filter(Alert.status == "firing")
+                        .all()
+                    )
+                    if db_alerts:
+                        for db_alert in db_alerts:
+                            db_alert.status = "resolved"
+                            db_alert.resolved_at = now
                         session.commit()
-                        logger.info("alert_resolved", dedup_key=dedup_key)
+                        logger.info("alert_resolved", dedup_key=dedup_key,
+                                    rows=len(db_alerts))
                         self._dispatch_webhook(
-                            {k: v for k, v in db_alert.__dict__.items() if not k.startswith("_")}
+                            {k: v for k, v in db_alerts[0].__dict__.items()
+                             if not k.startswith("_")}
                         )
                         return True
-                    # Not found in DB — fall back to in-memory result
+                    # Nothing firing under this key — fall back to in-memory result
                     return found
             except Exception as e:
                 logger.error("alert_resolve_failed", error=str(e))
                 return False
         return found
+
+    def _refresh_existing(self, dedup_key: str, message: str,
+                          metadata: dict | None) -> dict | None:
+        """Merge a re-raise into the already-firing row for ``dedup_key``.
+
+        Returns the refreshed dict, or None when nothing is currently firing
+        under that key (in which case the caller should insert normally).
+
+        The ``profiles`` list in metadata is UNIONED rather than replaced: the
+        row is per-provider, and each route that trips later must be added to
+        it, not overwrite the routes that tripped first.
+        """
+        if self._engine is None:
+            return None
+        try:
+            with get_session(self._engine) as session:
+                db_alert = (
+                    session.query(Alert)
+                    .filter(Alert.dedup_key == dedup_key)
+                    .filter(Alert.status == "firing")
+                    .first()
+                )
+                if db_alert is None:
+                    return None
+                merged = json.loads(db_alert.metadata_json or "{}")
+                incoming = metadata or {}
+                union = sorted(set(merged.get("profiles") or [])
+                               | set(incoming.get("profiles") or []))
+                merged.update({k: v for k, v in incoming.items() if k != "profiles"})
+                if union:
+                    merged["profiles"] = union
+                db_alert.metadata_json = json.dumps(merged)
+                db_alert.message = message
+                session.commit()
+                refreshed = _alert_to_dict(db_alert)
+                refreshed["metadata"] = merged
+                self._active_alerts[dedup_key] = refreshed
+                logger.info("alert_refreshed", dedup_key=dedup_key,
+                            profiles=len(union))
+                return refreshed
+        except Exception as e:
+            logger.error("alert_refresh_failed", error=str(e), dedup_key=dedup_key)
+            return None
 
     def _persist_alert(self, alert: dict) -> None:
         """Write alert to SQLite. Non-blocking — failures are logged not raised."""

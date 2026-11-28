@@ -22,6 +22,10 @@ class LCPError(Exception):
     # Optional client-safe override for the message. When set, ``to_dict()``
     # returns this instead of the (possibly sensitive) exception message.
     client_message: str | None = None
+    # Optional ``Retry-After`` seconds. Set on errors that are TRANSIENT by nature — a
+    # full gateway (LCP-5029/5030) is asking the caller to come back, not reporting a
+    # fault, and telling it how long to wait is what stops it retrying into the queue.
+    retry_after: int | None = None
 
     def __init__(self, message: str = "", *, details: dict | None = None):
         super().__init__(message)
@@ -155,6 +159,27 @@ class AllProvidersFailedError(LCPError):
     # Don't leak provider names / failure details to the client — those go to
     # the server logs only.
     client_message = "All configured providers failed to fulfill the request. Please try again shortly."
+
+
+class ProviderAtCapacityError(LCPError):
+    """Every step in the chain is at its provider's declared concurrency ceiling.
+
+    Distinct from ``AllProvidersFailedError`` (a provider BROKE) and from the gateway's
+    per-profile admission cap (a CALLER's fairness limit). Here nothing is broken: the
+    provider declared ``max_streams`` and is already serving that many, so the chain has
+    nowhere to go. That is a 503 with ``Retry-After`` — the caller should come back — not
+    a 502, which tells them the gateway is unhealthy when it is merely full.
+
+    Capacity belongs to the provider because the provider is what runs out: 7 profiles may
+    share one 8-slot engine, so a per-profile limit cannot bound what the engine receives.
+    """
+    code = "LCP-5030"
+    status_code = 503
+    retry_after = 5
+    client_message = (
+        "Every provider this profile may use is at its concurrency limit right now. "
+        "Retry shortly (see the Retry-After header)."
+    )
 
 
 class RequestUnsupportedError(LCPError):

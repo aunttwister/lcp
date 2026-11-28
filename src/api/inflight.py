@@ -23,6 +23,7 @@ request is worse than no aid at all.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import uuid
@@ -139,3 +140,82 @@ def count() -> int:
     """Number of in-flight requests, without building the snapshot."""
     with _LOCK:
         return len(_ENTRIES)
+
+
+# ── Admission control (2026-11-26 retry storm) ──────────────────────────────
+# During the storm every client reconnect became ANOTHER queued stream: the
+# queue grew to 10, and cold 249k-token prefills meant every entry needed
+# minutes before its first byte — far past the client's patience. Failing a new
+# stream FAST (503 + Retry-After) instead of forwarding it into a lost race is
+# what breaks that loop: the client gets a decision immediately and retries on
+# its own schedule instead of feeding the queue.
+#
+# MEASURED 2026-11-26 (A/B: shipped vs pre-fix image, same engine, same DB) —
+# this guard is the one with a real differential, and the companion
+# cancel-on-disconnect change is NOT.
+#   * 5th concurrent stream on a capped profile: 503 in 0.00 s + Retry-After
+#     with the guard, 200 without it.
+#   * requests_waiting with 4 live streams: 0 with, 1 without.
+#   * Engine release after a mid-stream client abort: 10.1 s on BOTH images —
+#     the pre-fix path already closed the upstream (failed write -> handler
+#     thread dies -> generator finalized by refcount -> finally: resp.close()).
+#     So cancel-on-disconnect is hardening, not the fix.
+#   * What the disconnect change does NOT cover, and neither does this one: a
+#     request whose upstream never produces a first byte. Nothing is written, so
+#     no write error can fire; the slot is held until the upstream read timeout
+#     (LCP_UPSTREAM_READ_TIMEOUT) x chain attempts. See
+#     tests/test_upstream_timeout_bound.py.
+#: Cap of concurrent STREAMING requests per profile. 0 disables the guard.
+_STREAM_LIMIT_ENV = "LCP_MAX_STREAMS_PER_PROFILE"
+_STREAM_LIMIT_DEFAULT = 4
+
+
+def stream_limit() -> int:
+    """Concurrent-stream cap per profile (env ``LCP_MAX_STREAMS_PER_PROFILE``).
+
+    0 disables admission control. Total — a bad env value falls back to the
+    default rather than failing the request path that consults it.
+    """
+    raw = os.environ.get(_STREAM_LIMIT_ENV, "")
+    try:
+        value = int(raw) if raw else _STREAM_LIMIT_DEFAULT
+    except (TypeError, ValueError):
+        value = _STREAM_LIMIT_DEFAULT
+    return max(value, 0)
+
+
+def streams_active(profile: str) -> int:
+    """Number of streaming requests currently in flight for ``profile``.
+
+    The CALLER-side count: one profile's blast radius. Distinct from
+    :func:`streams_active_for_provider`, which counts what the upstream is serving —
+    fairness versus capacity. Both are needed; neither implies the other.
+    """
+    key = profile or "unknown"
+    with _LOCK:
+        return sum(1 for v in _ENTRIES.values()
+                   if v.get("stream") and (v.get("profile") or "unknown") == key)
+
+
+def streams_active_for_provider(provider: str, exclude: str | None = None) -> int:
+    """Number of streaming requests currently on the wire against ``provider``.
+
+    Counted across EVERY profile, because capacity is a property of the provider and not
+    of the caller: several profiles may share one upstream, and the provider only sees the
+    total. An entry counts under the provider it is CURRENTLY on — ``update()`` moves it
+    as a chain advances (CUR-329) — so this matches what the provider is actually serving,
+    not which profile asked first.
+
+    ``exclude`` drops one token: the handler registers a request as in-flight BEFORE the
+    chain runs, so the request being admitted is already in the registry. Without excluding
+    it the request counts ITSELF against the ceiling, and a provider capped at 2 admits only
+    one — measured 2026-11-26 (cap 2, one stream live, the second answered 503 while the
+    gate logged ``on_wire: 2``). The entry is only genuinely "on the wire" once a step
+    passes every gate, so the caller's own entry must not be counted against itself.
+    """
+    key = provider or "unknown"
+    with _LOCK:
+        return sum(1 for tok, v in _ENTRIES.items()
+                   if tok != exclude
+                   and v.get("stream") and (v.get("provider") or "unknown") == key)
+

@@ -16,8 +16,10 @@ from ..api.request_pipeline import (
     calculate_cost,
     try_chain,
     record_cost,
+    close_upstream_stream,
     capture_reasoning_from_response,
     capture_reasoning_from_sse,
+    ClientDisconnectedError,
 )
 from ..api.cost_estimator import estimate_from_request
 from ..api.prompt_cache import get_prompt_cache
@@ -40,6 +42,7 @@ from ..api.exceptions import (
     CreditExhaustedError,
     ForbiddenError,
     LCPError,
+    ProviderAtCapacityError,
     ProviderBadRequestError,
     ProviderError,
     ToolBlockedError,
@@ -217,13 +220,15 @@ class LCPHandler(
         """Suppress default http.server logging — we use structlog."""
         pass
 
-    def _send_json(self, data: dict, status: int = 200):
+    def _send_json(self, data: dict, status: int = 200, headers: dict | None = None):
         """Send a JSON response. Logs but does not crash on client disconnect."""
         body = json.dumps(data).encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -250,7 +255,10 @@ class LCPHandler(
         else:
             payload = {"code": "LCP-5001", "message": "internal error"}
             status = status if status is not None else 500
-        self._send_json({"error": payload}, status)
+        self._send_json({"error": payload}, status,
+                        headers=({"Retry-After": str(exc.retry_after)}
+                                 if isinstance(exc, LCPError) and exc.retry_after
+                                 else None))
 
     def _resolve_profile(self) -> str | None:
         """Extract profile name from URL path. Returns None for non-profile routes."""
@@ -694,6 +702,40 @@ class LCPHandler(
 
             t0 = time.time()
 
+            # Admission control (2026-11-26 retry storm). When the engine queue
+            # saturates, every streaming retry becomes another queue entry: the
+            # client gives up and reconnects, and each reconnect waits behind the
+            # last one plus a minutes-long cold prefill. Failing FAST here — 503
+            # with Retry-After — gives the client a decision instead of a silent
+            # quarter-hour wait. Streams only: non-streaming calls are bounded by
+            # the chain's own step timeouts. 0 in the env
+            # (LCP_MAX_STREAMS_PER_PROFILE) disables the guard.
+            #
+            # MEASURED 2026-11-26 (A/B vs the pre-fix image, same engine): this is
+            # the guard that actually breaks the loop — the 5th concurrent stream
+            # returns 503 in 0.00 s with a Retry-After header and 200 without it,
+            # and requests_waiting stays at 0 instead of 1.
+            if bool(body.get("stream", False)):
+                _stream_limit = in_flight.stream_limit()
+                _stream_active = in_flight.streams_active(profile)
+                if _stream_limit and _stream_active >= _stream_limit:
+                    logger.warning("admission_rejected", profile=profile,
+                                   active=_stream_active, limit=_stream_limit)
+                    _busy = json.dumps({"error": {"code": "LCP-5029", "message": (
+                        f"Profile '{profile}' already has {_stream_limit} concurrent "
+                        "streams in flight; retry shortly (see the Retry-After header).")}}
+                    ).encode("utf-8")
+                    try:
+                        self.send_response(503)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(_busy)))
+                        self.send_header("Retry-After", "5")
+                        self.end_headers()
+                        self.wfile.write(_busy)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        logger.debug("client_disconnected", path=self.path, admission="busy")
+                    return
+
             # Register the request as in-flight. The `requests` table gains
             # its row only in record_cost(), after the reply has left, so a
             # call that is still running is visible nowhere else. Cleared in
@@ -747,6 +789,11 @@ class LCPHandler(
             response_body, status, provider, model = try_chain(
                 profile, profile_cfg, body, self.config, warning_sink=_warning_sink,
                 session_id=session_id, on_step=_note_inflight_step,
+                self_token=_inflight_token,
+                # The caller's own socket: the streaming relay watches it for EOF,
+                # so a client that gives up during a silent prefill frees the slot
+                # in milliseconds instead of after the read timeout.
+                client_socket=getattr(self, "connection", None),
             )
             if _warning_sink:
                 self._pending_headers["X-LCP-Context-Warning"] = " | ".join(_warning_sink)
@@ -771,8 +818,28 @@ class LCPHandler(
                         self.wfile.write(chunk)
                         self.wfile.flush()
                         sse_parts.append(chunk)
+                except ClientDisconnectedError:
+                    # The client left while the upstream was still silent, so no
+                    # write ever failed and the old write-error path could not
+                    # see it. Not an error to report: the caller is gone, and the
+                    # finally below closes the upstream socket immediately.
+                    logger.info("client_disconnected_silent_upstream", path=self.path,
+                                stream="SSE")
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     logger.debug("client_disconnected", path=self.path, stream="SSE")
+                finally:
+                    # Cancel-on-disconnect (2026-11-26 storm): without this the
+                    # upstream relay generator stayed suspended at its yield
+                    # forever when the client vanished — its `finally:
+                    # resp.close()` never ran, the engine socket stayed open, and
+                    # the abandoned generation kept holding a PARALLEL=8 slot for
+                    # the rest of its thinking budget while every reconnect
+                    # queued behind it. Closing the raw reader closes the
+                    # upstream socket; vLLM-derived engines abort the generation
+                    # when the client connection drops. Runs on EVERY exit
+                    # (success, disconnect, unexpected error) — exhausted
+                    # generators tolerate a second close.
+                    close_upstream_stream(response_body)
 
                 full_sse = b"".join(sse_parts)
                 # Capture reasoning_content from the stream so it can be
@@ -971,6 +1038,12 @@ class LCPHandler(
             record_cost(self.engine, profile, "unknown", "unknown", cost_info, False,
                        "all_providers_failed", [], error_detail=str(e),
                        agent_generated=agent_generated, agent_identity=agent_identity)
+            self._send_error(e)
+        except ProviderAtCapacityError as e:
+            # Not a fault: every provider this profile may use is full. Log it as a
+            # capacity event (so "the lane is saturated" is greppable without reading
+            # it as a provider outage) and let _send_error carry the 503 + Retry-After.
+            logger.warning("provider_at_capacity", profile=profile, error=str(e))
             self._send_error(e)
         except ProviderError as e:
             # Any other typed provider error (timeout, rate limit, upstream

@@ -1506,9 +1506,18 @@ class CapabilityRouter:
                 # order (invariant 1) or dict iteration.
                 target_steps.append(((idx, pos), s))
         target_tuples = {(s["provider"], s["model"]) for _, s in target_steps}
+        # Dedup fallbacks on the LOGICAL model, not the raw string. The target step carries
+        # the provider-side spelling from the registry (``GLM-5.3-Flash-EXL3``) while the
+        # profile's chain step may carry the logical spelling (``glm-5.3-flash-exl3``);
+        # comparing raw strings therefore missed the match and emitted the SAME provider
+        # again as a fallback, so every request was attempted TWICE against one provider.
+        # Observed 2026-11-26 as a 1-step chain walked twice in the same request.
+        target_logical = {(p, logical_model_name(m, self.db_path)) for p, m in target_tuples}
         fallbacks: list[tuple[tuple[int, int], dict]] = []
         for pos, s in enumerate(chain):
             if (s["provider"], s["model"]) in target_tuples:
+                continue
+            if (s["provider"], logical_model_name(s["model"], self.db_path)) in target_logical:
                 continue
             if request_tokens > 0:
                 # Drop fallback models whose context can't hold the request — a

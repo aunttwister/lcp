@@ -1607,6 +1607,15 @@ class ProviderEndpoints:
             "api_base": body.get("api_base", ""),
             "models": body.get("models", []),
         }
+        if body.get("max_streams"):
+            try:
+                _ms = int(body["max_streams"])
+            except (TypeError, ValueError):
+                self._send_json(
+                    {"error": "max_streams must be a positive integer (or null to clear)"}, 400)
+                return
+            if _ms > 0:
+                provider_data["max_streams"] = _ms
         cfg.raw.setdefault("providers", {})[name] = provider_data
         cfg.save()
         # The type is a HARD value in the provider_types table (alembic 029),
@@ -1681,6 +1690,25 @@ class ProviderEndpoints:
             pdata["api_base"] = body["api_base"]
         if "models" in body:
             pdata["models"] = body["models"]
+        if "max_streams" in body:
+            # Declared concurrency ceiling for this provider, shared by every profile
+            # routed to it. Absent/null/0/negative CLEARS the ceiling (unlimited) —
+            # LCP never invents a capacity the deployment did not declare.
+            raw = body["max_streams"]
+            if raw in (None, "", 0, "0"):
+                pdata.pop("max_streams", None)
+            else:
+                try:
+                    val = int(raw)
+                except (TypeError, ValueError):
+                    self._send_json(
+                        {"error": "max_streams must be a positive integer (or null to clear)"},
+                        400)
+                    return
+                if val < 1:
+                    pdata.pop("max_streams", None)
+                else:
+                    pdata["max_streams"] = val
         cfg.save()
         # Best-effort: refresh the models' served context windows.
         _auto_learn_model_contexts(cfg, name, pdata.get("api_base", ""))

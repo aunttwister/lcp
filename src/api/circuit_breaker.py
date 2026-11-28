@@ -32,8 +32,42 @@ _ERROR_WEIGHTS = {
 }
 
 
+def _provider_alert_key(provider: str, base_url: str, status: str) -> str:
+    """Alert dedup key for a provider outage — per PROVIDER, not per profile.
+
+    One engine serves many profiles through the same (provider, base_url). A key
+    that embeds the profile turns a single outage into N rows, one per route
+    (measured live 2026-11-23: 12 rows for 7 profiles from one Spark restart).
+    The affected routes are carried in the row's metadata `profiles` list
+    instead, so no information is lost to the deduping.
+    """
+    return f"provider:{provider}:{base_url}:{status}"
+
+
+def _resolve_provider_alert(provider: str, base_url: str, profile: str) -> None:
+    """Close the open dead/degraded alert for this provider. Never raises.
+
+    Called on the healthy transition. AlertManager.resolve() closes every
+    still-firing row under the failure key(s); the separate
+    ``circuit_breaker_recovery`` row is still fired afterwards as the audit
+    trail of WHEN the provider came back.
+    """
+    try:
+        from .alert_manager import get_alert_manager
+        try:
+            from .runtime import resolve_service
+            am = resolve_service("alert_manager", fallback=get_alert_manager)
+        except Exception:  # noqa: BLE001
+            am = get_alert_manager()
+        if am is not None:
+            for status in ("dead", "degraded"):
+                am.resolve(_provider_alert_key(provider, base_url, status))
+    except Exception as exc:  # noqa: BLE001 — alerting must never break the breaker
+        logger.warning("breaker_alert_resolve_failed", error=str(exc))
+
+
 def _fire_transition_alert(rule: str, severity: str, title: str, message: str,
-                           dedup_key: str) -> None:
+                           dedup_key: str, metadata: dict | None = None) -> None:
     """Fire an alert on a breaker state transition. Never raises.
 
     Before 2026-10-23 the AlertManager declared ``provider_dead``,
@@ -52,7 +86,7 @@ def _fire_transition_alert(rule: str, severity: str, title: str, message: str,
             am = get_alert_manager()
         if am is not None:
             am.fire(rule=rule, severity=severity, title=title, message=message,
-                    dedup_key=dedup_key)
+                    dedup_key=dedup_key, metadata=metadata)
     except Exception as exc:  # noqa: BLE001 — alerting must never break the breaker
         logger.warning("breaker_alert_failed", rule=rule, error=str(exc))
 
@@ -315,12 +349,17 @@ class CircuitBreaker:
                 old_status=old_status,
                 new_status="healthy",
             )
+            # Close the open dead/degraded alert(s) for this provider BEFORE
+            # firing the recovery row: the failure row must stop saying it is
+            # firing the moment the provider is back (the 897-row backlog of
+            # 2026-11-25 was rows that never closed on exactly this transition).
+            _resolve_provider_alert(provider, base_url, profile)
             _fire_transition_alert(
                 "circuit_breaker_recovery",
                 "info",
                 f"Provider {provider}/{profile} recovered",
                 f"{provider} on {base_url} recovered from {old_status} to healthy.",
-                f"provider:{provider}:{profile}:{base_url}:recovered",
+                _provider_alert_key(provider, base_url, "recovered"),
             )
         self._persist(provider, base_url, profile)
 
@@ -371,14 +410,19 @@ class CircuitBreaker:
                 error_type=error_type,
                 error_reason=error_reason,
             )
+            # One alert per (provider, base_url, status), NOT per profile — the
+            # affected routes ride along in metadata.profiles (UNION-merged by
+            # AlertManager on re-raise, so every tripping profile accumulates).
             _fire_transition_alert(
                 "provider_dead" if new_status == "dead" else "provider_degraded",
                 "critical" if new_status == "dead" else "warning",
-                f"Provider {provider}/{profile} is {new_status}",
+                f"Provider {provider} is {new_status}",
                 (f"{provider} on {base_url} went {old_status} -> {new_status} after "
                  f"{n} consecutive failures"
                  + (f": {error_reason}" if error_reason else "")),
-                f"provider:{provider}:{profile}:{base_url}:{new_status}",
+                _provider_alert_key(provider, base_url, new_status),
+                metadata={"provider": provider, "base_url": base_url,
+                          "profiles": [profile], "status": new_status},
             )
         self._persist(provider, base_url, profile)
 

@@ -7,6 +7,8 @@ Handles the full request flow:
 import json
 import os
 import random
+import select
+import socket
 import threading
 import time
 import urllib.error
@@ -19,9 +21,11 @@ from .circuit_breaker import get_circuit_breaker
 from .cost_plugins import get_registry
 from .cost_plugins.base import select_rates
 from .runtime import resolve_service
+from . import inflight as in_flight
 from .exceptions import (
     AllProvidersFailedError,
     ConfigError,
+    ProviderAtCapacityError,
     ProviderAuthError,
     ProviderBadRequestError,
     ProviderFirstByteTimeoutError,
@@ -60,6 +64,23 @@ T = TypeVar("T")
 # unaffected because each 8KB chunk read resets the window.
 _UPSTREAM_READ_TIMEOUT_DEFAULT = 900.0
 _UPSTREAM_READ_TIMEOUT_ENV = "LCP_UPSTREAM_READ_TIMEOUT"
+
+# Client-disconnect watch (2026-11-27). The relay blocks in ``resp.read()`` while
+# the upstream is silent — a cold prefill emits nothing for minutes — so a client
+# that gives up cannot be noticed until the read timeout expires. Measured before
+# the fix: client killed at +5 s at a 60 s timeout, slot held 54.5 s after it left.
+_CLIENT_WATCH_ENV = "LCP_CLIENT_DISCONNECT_WATCH"
+_CLIENT_WATCH_TICK_S = 0.1
+
+
+class ClientDisconnectedError(Exception):
+    """The client closed the connection while the upstream was still silent.
+
+    Not a provider fault and not a client error to report: the caller is gone.
+    Kept distinct from ``ProviderTimeoutError`` so the chain does NOT fail over
+    into another provider for a request nobody is waiting for, and distinct from
+    the write-time ``BrokenPipeError`` path because nothing was ever written.
+    """
 
 # Providers that hard-require a stored API key. Everything else (llama.cpp and
 # any user-added endpoint) runs keyless.
@@ -100,6 +121,171 @@ def _upstream_read_timeout() -> float:
     except (TypeError, ValueError):
         value = _UPSTREAM_READ_TIMEOUT_DEFAULT
     return max(value, 30.0)
+
+
+def _client_disconnect_watch_enabled() -> bool:
+    """Whether the streaming relay watches the client socket for EOF.
+
+    ``LCP_CLIENT_DISCONNECT_WATCH=0`` (or false/no/off) restores the exact
+    pre-2026-11-27 behaviour, so the fix can be turned off in place — no rebuild
+    — if the hot path ever misbehaves. Default ON: the leak it closes held a
+    PARALLEL slot for the full read timeout after the client had left.
+    """
+    raw = os.environ.get(_CLIENT_WATCH_ENV, "")
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _read_available(resp, limit: int) -> bytes:
+    """Read what has actually arrived, never buffer-filling up to ``limit``.
+
+    ``HTTPResponse.read(n)`` on a chunked body loops over chunks until it holds
+    ``n`` bytes or hits EOF. For an SSE stream whose first chunk is tiny (the
+    engine's 117-byte role delta) that turns a "readable" socket into a blocking
+    read for the entire prefill — the exact stall the client watch exists to see
+    through. ``read1()`` returns after one chunk/whatever is buffered.
+
+    While more bytes are immediately available the loop keeps coalescing, so the
+    relay still hands the handler multi-KiB blocks instead of one write per SSE
+    frame. It stops at the first moment the socket is quiet, which is safe:
+    ``select()`` already decided data was there, and the caller re-selects.
+
+    Falls back to ``read()`` for responses without ``read1`` (file objects, test
+    doubles), where the blocking behaviour is the historical one anyway.
+    """
+    read1 = getattr(resp, "read1", None)
+    if read1 is None:
+        return resp.read(limit)
+    parts: list[bytes] = []
+    size = 0
+    while size < limit:
+        piece = read1(limit - size)
+        if not piece:
+            break
+        parts.append(piece)
+        size += len(piece)
+        try:
+            fileno = resp.fileno()
+        except Exception:  # noqa: BLE001 — no descriptor, no coalescing
+            break
+        try:
+            ready, _, _ = select.select((fileno,), (), (), 0)
+        except (OSError, ValueError):
+            break
+        if not ready:
+            break
+    return b"".join(parts)
+
+
+def _peer_eof(sock) -> bool:
+    """True when the peer has closed its end. Never raises, never blocks.
+
+    ``MSG_PEEK`` inspects without consuming, and ``MSG_DONTWAIT`` guarantees the
+    call returns even if the readiness reported by ``select`` was raced away.
+    Data means the peer is alive (a client that sends bytes mid-response is odd,
+    not gone); only a zero-length read means EOF.
+    """
+    flags = socket.MSG_PEEK
+    dontwait = getattr(socket, "MSG_DONTWAIT", 0)
+    try:
+        return sock.recv(1, flags | dontwait) == b""
+    except (BlockingIOError, InterruptedError):
+        return False
+    except OSError:
+        # EBADF/ENOTCONN/ECONNRESET: our handle is gone too, so the request
+        # cannot be delivered either way.
+        return True
+
+
+def _upstream_raw_socket(resp):
+    """A selectable handle on the upstream connection, or None.
+
+    ``resp.fp.raw._sock`` is NOT usable here. Measured 2026-11-27: ``makefile()``
+    leaves that socket object detached ("[closed]") while its fd is still live, so
+    ``select()`` on it reports readable immediately, the loop returns "upstream",
+    and the relay walks straight into a blocking ``read()`` — the watch looks
+    installed and does nothing. Confirmed on an isolated harness: with the
+    ``_sock`` handle the disconnect was still only noticed at the 60 s timeout;
+    with the response object it was noticed at +0.0 s.
+
+    The response itself exposes ``fileno()`` and is the documented selectable —
+    verified readable-with-data and quiet-after-drain. Returning None is not a
+    failure: the relay falls back to a blocking read.
+    """
+    for candidate in (resp, getattr(resp, "fp", None)):
+        try:
+            if candidate is not None and candidate.fileno() >= 0:
+                return candidate
+        except Exception:  # noqa: BLE001 — keep trying the next handle
+            continue
+    return None
+
+
+def _await_upstream(upstream_sock, client_sock, gap_s: float, since: float) -> str:
+    """Wait until the upstream has bytes, the client disappears, or the gap expires.
+
+    Returns ``"upstream"``, ``"client_gone"`` or ``"timeout"``.
+
+    Blocking on a socket read is what makes a silent upstream hide a dead
+    client: no write is attempted, so no ``BrokenPipeError`` can fire. Watching
+    BOTH descriptors turns that into a millisecond-scale event. The ``gap_s``
+    deadline preserves the pre-existing read-timeout semantics — the socket
+    timeout no longer fires on its own once reads are gated by ``select``.
+
+    FAIL-OPEN, always: this is a watcher, and a watcher must never be able to
+    break a request. Observed in prod 2026-11-28 on the first live call —
+    ``HTTPResponse.fileno()`` raises ``AttributeError: 'NoneType' object has no
+    attribute 'fileno'`` once the response's ``fp`` is gone, which the except
+    clause below did not cover, so the request died mid-stream and failed over to
+    a paid provider. Any error here means "cannot watch", which is the old
+    behaviour: read and let the socket timeout do its job.
+    """
+    while True:
+        remaining = gap_s - (time.monotonic() - since)
+        if remaining <= 0:
+            return "timeout"
+        try:
+            fds = (upstream_sock.fileno(), client_sock.fileno())
+        except Exception:  # noqa: BLE001 — no descriptor: cannot watch, fail open
+            # Callers pass raw descriptors so a missing ``fileno`` (the response
+            # object closing under us) can never raise inside select().
+            return "upstream"
+        try:
+            ready, _, _ = select.select(
+                fds, (), (), min(remaining, _CLIENT_WATCH_TICK_S)
+            )
+        except (OSError, ValueError, AttributeError):
+            # Descriptor already closed by us, or an invalid fd: the connection
+            # is not deliverable, which is what a disconnect means here.
+            return "client_gone"
+        if fds[0] in ready:
+            return "upstream"
+        if fds[1] in ready and _peer_eof(client_sock):
+            return "client_gone"
+
+
+def provider_stream_cap(provider_cfg: dict | None) -> int | None:
+    """The provider's declared concurrency ceiling (``max_streams``), or None.
+
+    Capacity is the PROVIDER's property, not the profile's, because the provider is what
+    runs out. Measured 2026-11-26: 7 profiles routed to one 8-slot engine, so a
+    per-profile cap of 4 admitted up to 28 concurrent streams and the engine queued — the
+    guard bounded each caller and nothing bounded the resource. A cloud provider has a
+    different ceiling from a local box, which is why this is declared per provider rather
+    than as one number for the gateway: a single global value would either strangle the
+    cloud path or leave the local box unprotected.
+
+    Absent, non-numeric or <= 0 means "no declared ceiling". LCP deliberately does not
+    invent a capacity for an upstream it knows nothing about — that would bake THIS
+    deployment's numbers into the product.
+    """
+    raw = (provider_cfg or {}).get("max_streams")
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
 
 
 def first_byte_timeout(profile_cfg: dict, step: dict, config=None) -> float | None:
@@ -741,12 +927,74 @@ def _select_wire_format(provider_cfg: dict, body: dict) -> str:
     return ANTHROPIC_WIRE if is_anthropic_model(model) else OPENAI_WIRE
 
 
-def forward_request(provider_cfg: dict, body: dict, config, session_id: str | None = None):
+class _RelayStream:
+    """Iterable byte-stream wrapper that carries a close-handle to the raw reader.
+
+    Generators reject attribute assignment, so neither the raw relay generator
+    nor the Anthropic-translated one can carry ``_lcp_upstream_reader`` directly.
+    This thin wrapper exists only so the handler's cancel-on-disconnect path can
+    close the RAW generator — the owner of the upstream socket — without relying
+    on GeneratorExit propagating through a wrapper's yield (it never does, which
+    is exactly why abandoned generations kept engines decoding into dead
+    sockets during the 2026-11-26 retry storm).
+    """
+
+    __slots__ = ("_inner", "upstream_reader")
+
+    def __init__(self, inner: Any, upstream_reader: Any) -> None:
+        self._inner = inner
+        self.upstream_reader = upstream_reader
+
+    def __iter__(self) -> "_RelayStream":
+        return self
+
+    def __next__(self) -> Any:
+        return next(self._inner)
+
+    def close(self) -> None:
+        close = getattr(self._inner, "close", None)
+        if callable(close):
+            close()
+
+
+def close_upstream_stream(reader: Any) -> None:
+    """Close a streaming relay and the RAW upstream reader behind it. Never raises.
+
+    The cancel-on-disconnect half of the 2026-11-26 retry-storm fix. The relay
+    generator's own ``finally: resp.close()`` only runs when the generator is
+    driven to exhaustion or explicitly closed — a client that vanishes mid-stream
+    leaves it suspended at its yield, and the engine then keeps generating into a
+    dead socket, holding a PARALLEL slot while every reconnect queues behind it.
+    Closes both the relay (whose close delegates to its inner) and
+    ``upstream_reader`` (the raw generator set by ``forward_request``); closing
+    the upstream socket makes vLLM-derived engines abort the generation.
+    """
+    targets = [reader, getattr(reader, "upstream_reader", None)]
+    for target in targets:
+        if target is None:
+            continue
+        close = getattr(target, "close", None)
+        if not callable(close):
+            continue
+        try:
+            close()
+        except Exception:  # noqa: BLE001 — cleanup must never fail the request path
+            logger.debug("upstream_stream_close_failed", type=type(target).__name__)
+
+
+def forward_request(provider_cfg: dict, body: dict, config, session_id: str | None = None,
+                    client_socket: Any = None):
     """Forward a request to a provider.
 
     If body['stream'] is True, returns (chunk_iterable, status_code) where
     chunk_iterable yields raw bytes as they arrive from the upstream.
     Otherwise returns (response_body_dict, status_code).
+
+    ``client_socket`` (streaming only): the caller's connection. When given, the
+    relay watches it for EOF alongside the upstream, so a client that gives up
+    during a silent prefill is noticed in milliseconds instead of after the read
+    timeout. Ignored on the non-streaming path, which is already bounded by one
+    read deadline.
 
     ``session_id`` (optional): a stable per-conversation identifier forwarded as
     the ``x-opencode-session`` header. OpenCode requires this header to optimize
@@ -869,13 +1117,62 @@ def forward_request(provider_cfg: dict, body: dict, config, session_id: str | No
         if streaming:
             # Return a closure that yields chunks and closes the response when done.
             # This avoids buffering the entire SSE stream in memory.
+            #
+            # Client-disconnect watch (2026-11-27): gate each read on BOTH sockets,
+            # so a client that vanishes during a silent prefill is noticed in
+            # milliseconds rather than after the read timeout. See
+            # ClientDisconnectedError / _await_upstream.
+            _client_sock = client_socket if _client_disconnect_watch_enabled() else None
+            _upstream_sock = _upstream_raw_socket(resp) if _client_sock is not None else None
+            _watch = _client_sock is not None and _upstream_sock is not None
+            if _watch:
+                # Resolve both descriptors ONCE. If either has no usable fd the
+                # watch is simply off — a watcher that cannot watch must degrade
+                # to the previous blocking behaviour, never to a failed request.
+                try:
+                    _upstream_sock.fileno()
+                    _client_sock.fileno()
+                except Exception:  # noqa: BLE001
+                    _watch = False
+
             def chunk_reader():
                 first = True
+                # Deadline for upstream SILENCE. Once reads are gated by select()
+                # the socket timeout never fires on its own, so the gap is
+                # enforced here — preserving the previous semantics (and the
+                # first-byte budget distinction) exactly.
+                since = time.monotonic()
                 try:
                     while True:
-                        chunk = resp.read(8192)
+                        if _watch:
+                            state = _await_upstream(_upstream_sock, _client_sock,
+                                                    _read_timeout, since)
+                            if state == "client_gone":
+                                raise ClientDisconnectedError(
+                                    f"client disconnected while {provider_cfg['provider']} "
+                                    f"was still silent ({time.monotonic() - since:.1f}s in)"
+                                )
+                            if state == "timeout":
+                                raise TimeoutError("upstream silent")
+                            # ``resp.read(8192)`` is WRONG once select() gates the read:
+                            # on a chunked response CPython keeps pulling chunk after
+                            # chunk until it HAS 8192 bytes or sees EOF, so a small
+                            # first chunk (the engine's role delta) makes select say
+                            # "readable" and the read then parks in the socket for the
+                            # whole prefill — the watch looks installed and does nothing.
+                            # Measured 2026-11-28: 1 of 5 harness runs detected the
+                            # disconnect, the other 4 blocked the full 60 s, depending
+                            # only on whether >=8 KiB happened to be buffered.
+                            # ``read1()`` returns what has actually arrived; coalesce
+                            # while more is immediately available so the relay still
+                            # hands the handler multi-KiB blocks instead of one write
+                            # per SSE frame.
+                            chunk = _read_available(resp, 8192)
+                        else:
+                            chunk = resp.read(8192)
                         if not chunk:
                             break
+                        since = time.monotonic()
                         if first:
                             first = False
                             if _budget:
@@ -909,7 +1206,16 @@ def forward_request(provider_cfg: dict, body: dict, config, session_id: str | No
                 # Translate Anthropic SSE -> OpenAI SSE incrementally so clients
                 # and the streaming cost accountant keep reading one format.
                 reader = sse_to_openai(reader)
-            return reader, resp.status
+            # Cancel-on-disconnect contract (2026-11-26 storm): hand the handler
+            # a close-handle to the RAW upstream generator. Closing the
+            # Anthropic-translated generator alone does NOT close the upstream
+            # socket — GeneratorExit stops at the wrapper's yield and never
+            # reaches chunk_reader's `finally: resp.close()`, so the engine kept
+            # decoding into a dead connection, holding a PARALLEL slot for the
+            # rest of its thinking budget while every client reconnect queued
+            # behind it. The handler closes the whole relay via
+            # close_upstream_stream().
+            return _RelayStream(reader, chunk_reader), resp.status
         else:
             raw = resp.read()
             resp.close()
@@ -1035,7 +1341,9 @@ def call_with_retry(request_fn: Callable[[], T], retry_cfg=None) -> T:
 def try_chain(profile_name: str, profile_cfg: dict, body: dict, config,
               warning_sink: list | None = None,
               session_id: str | None = None,
-              on_step=None) -> tuple[dict, int, str, str]:
+              on_step=None,
+              self_token: str | None = None,
+              client_socket: Any = None) -> tuple[dict | Any, int, str, str]:
     """Try each provider in the chain. Returns (response, status, provider, model).
 
     ``warning_sink`` (optional): a list that receives human-readable warnings
@@ -1053,7 +1361,21 @@ def try_chain(profile_name: str, profile_cfg: dict, body: dict, config,
     step being tried (CUR-329); called here, not in the handler's loop, because
     only the chain knows when a step actually starts. A raising callback must
     never break the chain, so it is guarded like every other observer here.
+
+    ``self_token`` (optional): this request's own in-flight token. The handler
+    registers the request BEFORE the chain runs, so without it the provider-capacity
+    gate counts the request against itself and a provider capped at N admits N-1.
+
+    ``client_socket`` (optional): the caller's connection, handed to every
+    streaming attempt so a disconnect during a silent upstream is noticed
+    immediately instead of after the read timeout.
     """
+    # Pass ``client_socket`` only when there IS one, so a caller (or a test stub)
+    # that never supplies a socket sees exactly the pre-2026-11-27 call shape.
+    _forward_kwargs: dict = {"session_id": session_id}
+    if client_socket is not None:
+        _forward_kwargs["client_socket"] = client_socket
+
     cb = resolve_service("circuit_breaker", fallback=get_circuit_breaker)
     # Work on a COPY of the chain — a dynamic-router override must never mutate
     # the profile config in place, or every later request would use the rerouted
@@ -1072,6 +1394,10 @@ def try_chain(profile_name: str, profile_cfg: dict, body: dict, config,
     # 502 — see RequestUnsupportedError.
     attempted = 0
     rejected = 0
+    # Steps skipped because their provider is at its declared concurrency ceiling
+    # (2026-11-26). Tracked separately from failures: a full provider has not FAILED,
+    # so it must not be recorded as a failure nor latched degraded.
+    capacity_skipped = 0
     # Steps skipped *before the wire* because the provider cannot serve this request shape at all
     # (e.g. a json_schema response_format against a text-only provider). Like a rejection, this
     # means "no provider here can answer this", not "the gateway is broken".
@@ -1114,6 +1440,8 @@ def try_chain(profile_name: str, profile_cfg: dict, body: dict, config,
         )
         if reordered:
             chain = reordered  # apply to the local copy only
+            chain_len = len(chain)  # the router can grow/shrink the chain; the
+            # all-at-capacity test below compares against the steps it actually walked.
 
     # ── Context pre-flight: never send a request bigger than ANY model in the
     #    chain can hold. The router already excludes too-small models per
@@ -1204,6 +1532,32 @@ def try_chain(profile_name: str, profile_cfg: dict, body: dict, config,
             )
             errors.append(f"{provider_name}: circuit breaker open")
             continue
+
+        # Provider capacity gate (2026-11-26). The provider is the resource, so its
+        # declared ceiling is enforced HERE, beside the breaker, on every attempt that is
+        # about to consume a slot. Congestion is handled exactly like every other reason a
+        # step cannot serve this request: the step is skipped and the chain falls over —
+        # which is only expressible per provider, since a chain spans providers and only
+        # the one on the wire spends capacity. (A single global counter would either count
+        # cloud capacity against the local box or reject a request that had room on the
+        # cloud path.) Streaming only: a non-streaming call is bounded by its own step
+        # timeout and does not hold a decode slot open.
+        if bool(body.get("stream", False)):
+            _cap = provider_stream_cap(config.providers.get(provider_name))
+            if _cap is not None:
+                _on_wire = in_flight.streams_active_for_provider(provider_name,
+                                                                 exclude=self_token)
+                if _on_wire >= _cap:
+                    capacity_skipped += 1
+                    logger.warning(
+                        "provider_skipped_at_capacity",
+                        provider=provider_name,
+                        profile=profile_name,
+                        on_wire=_on_wire,
+                        cap=_cap,
+                    )
+                    errors.append(f"{provider_name}: at capacity ({_on_wire}/{_cap})")
+                    continue
 
         # NOTE (2026-10-27): a "degraded gating" block used to sit here and skip a
         # degraded step whenever any later step was healthy. It defeated the
@@ -1309,7 +1663,8 @@ def try_chain(profile_name: str, profile_cfg: dict, body: dict, config,
             attempted += 1
             t0 = time.time()
             resp, status = call_with_retry(
-                lambda: forward_request(step_with_key, step_body, config, session_id=session_id),
+                lambda: forward_request(step_with_key, step_body, config,
+                                        **_forward_kwargs),
                 retry_cfg,
             )
             hop_ms = int((time.time() - t0) * 1000)
@@ -1438,6 +1793,22 @@ def try_chain(profile_name: str, profile_cfg: dict, body: dict, config,
         raise RequestUnsupportedError(
             f"All {attempted + unservable} provider(s) in profile {profile_name} could not serve "
             f"the request ({rejected} rejected it as invalid, {unservable} cannot support it): "
+            f"{'; '.join(errors)}"
+        )
+
+    # Congestion is not a failure: if every step was skipped because its provider is at
+    # its declared ceiling, nothing was tried, nothing broke, and the honest answer is
+    # "come back shortly" (503 + Retry-After) rather than a 502 that reads as unhealthy.
+    # Checked before the generic failure below so a full gateway is not reported as a
+    # broken one — and so the caller is told to retry rather than to change their request.
+    if attempted == 0 and capacity_skipped and capacity_skipped == chain_len:
+        logger.warning(
+            "all_providers_at_capacity",
+            profile=profile_name,
+            steps=chain_len,
+        )
+        raise ProviderAtCapacityError(
+            f"All {chain_len} provider(s) in profile {profile_name} are at capacity: "
             f"{'; '.join(errors)}"
         )
 
