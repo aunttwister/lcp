@@ -1215,6 +1215,112 @@ class HealthEndpoints:
         cache = resolve_service("prompt_cache", fallback=get_prompt_cache)
         self._send_json(cache.stats)
 
+    def _alert_metric_lines(self, engine) -> list:
+        """Prometheus lines for the alert ledger.
+
+        Two fixes, operator GO 2026-11-28, both measured on prod:
+        - `lcp_alerts_open` counts DISTINCT dedup keys, not rows. The insert path
+          only dedupes within a 300 s cooldown, so one dead lane regrew 20 duplicate
+          rows in two hours and Grafana read ledger growth as 23 conditions.
+        - `lcp_alert_oldest_open_timestamp_seconds` is published per provider. The
+          single global scalar sat pinned at 2026-11-22 on funding-dry lanes, so the
+          Grafana ">24h open" rule could never go quiet. The global series is kept
+          until the rule is migrated to the labelled one.
+        """
+        from sqlalchemy import func
+
+        from ..api.models import Alert as _Alert
+        from ..api.models import get_session
+
+        with get_session(engine) as s:
+            rows = (
+                s.query(_Alert.severity, func.count(func.distinct(_Alert.dedup_key)))
+                .filter(_Alert.status == "firing")
+                .group_by(_Alert.severity)
+                .all()
+            )
+            firing = (
+                s.query(_Alert.dedup_key, _Alert.timestamp)
+                .filter(_Alert.status == "firing")
+                .order_by(_Alert.timestamp.asc())
+                .all()
+            )
+
+        def _ts(stamp):
+            try:
+                return datetime.fromisoformat(str(stamp)).timestamp()
+            except Exception:
+                return None
+
+        out = [
+            "# HELP lcp_alerts_open Distinct alert conditions currently firing",
+            "# TYPE lcp_alerts_open gauge",
+        ]
+        total_open = 0
+        for sev, cnt in rows:
+            sev = (sev or "unknown")
+            total_open += int(cnt or 0)
+            out.append('lcp_alerts_open{severity="%s"} %d' % (sev, int(cnt or 0)))
+        out.append('lcp_alerts_open{severity="all"} %d' % total_open)
+
+        out.append(
+            "# HELP lcp_alert_oldest_open_timestamp_seconds "
+            "Firing time of the oldest still-firing alert, per provider and global (0 = none)"
+        )
+        out.append("# TYPE lcp_alert_oldest_open_timestamp_seconds gauge")
+        ts = 0.0
+        per_provider = {}
+        for dedup_key, stamp in firing:
+            t = _ts(stamp)
+            if t is None:
+                continue
+            if ts == 0.0 or t < ts:
+                ts = t
+            # dedup_key shape: provider:{provider}:{base_url}:{status} — base_url
+            # itself contains colons, so the provider is always segment 1.
+            parts = (dedup_key or "").split(":")
+            provider = parts[1].replace('"', "") if len(parts) >= 3 and parts[0] == "provider" else "other"
+            if provider not in per_provider or t < per_provider[provider]:
+                per_provider[provider] = t
+        for provider, t in sorted(per_provider.items()):
+            out.append('lcp_alert_oldest_open_timestamp_seconds{provider="%s"} %.3f' % (provider, t))
+        out.append("lcp_alert_oldest_open_timestamp_seconds %.3f" % ts)
+        return out
+
+    def _breaker_metric_lines(self, engine) -> list:
+        """Prometheus lines for breaker / provider health.
+
+        Operator GO 2026-11-28: each open lane publishes a `reason` label,
+        classified from the persisted `last_failure_reason` by
+        `circuit_breaker.classify_reason`. Without it, Grafana could only express
+        "funding" as a hard-coded provider name list — which misread the opencode
+        subscription rejection as a provider fault. `reason` is empty while a lane
+        is closed: a healthy lane has no reason.
+        """
+        from ..api.circuit_breaker import classify_reason
+        from ..api.models import ProviderHealth as _PH
+        from ..api.models import get_session
+
+        with get_session(engine) as s:
+            ph_rows = s.query(_PH).all()
+
+        out = [
+            "# HELP lcp_breaker_open Provider circuit breaker is open (1) or closed (0)",
+            "# TYPE lcp_breaker_open gauge",
+            "# HELP lcp_consecutive_failures Consecutive failures recorded for the provider lane",
+            "# TYPE lcp_consecutive_failures gauge",
+        ]
+        for r in ph_rows:
+            prov = (r.provider or "unknown").replace('"', "")
+            prof = (r.profile or "").replace('"', "")
+            is_open = 1 if (r.status or "") in ("dead", "degraded") else 0
+            fails = int(r.consecutive_failures or 0)
+            reason = classify_reason(r.last_failure_reason) if is_open else ""
+            lbl = '{provider="%s",profile="%s",reason="%s"}' % (prov, prof, reason)
+            out.append("lcp_breaker_open%s %d" % (lbl, is_open))
+            out.append("lcp_consecutive_failures%s %d" % (lbl, fails))
+        return out
+
     def _serve_metrics(self):
         """Prometheus-compatible metrics endpoint."""
         from sqlalchemy import func
@@ -1290,59 +1396,14 @@ class HealthEndpoints:
         # The point is the AGE. Measured 2026-11-27: 922 alerts firing, 779 critical,
         # oldest open since 2026-10-24 — a 34-day-old "critical" that nothing surfaced.
         try:
-            from ..api.models import Alert as _Alert
-            with get_session(self.engine) as s:
-                rows = (
-                    s.query(_Alert.severity, func.count(_Alert.id))
-                    .filter(_Alert.status == "firing")
-                    .group_by(_Alert.severity)
-                    .all()
-                )
-                oldest = (
-                    s.query(_Alert.timestamp)
-                    .filter(_Alert.status == "firing")
-                    .order_by(_Alert.timestamp.asc())
-                    .first()
-                )
-            out.append("# HELP lcp_alerts_open Alerts currently in firing state")
-            out.append("# TYPE lcp_alerts_open gauge")
-            total_open = 0
-            for sev, cnt in rows:
-                sev = (sev or "unknown")
-                total_open += int(cnt or 0)
-                out.append('lcp_alerts_open{severity="%s"} %d' % (sev, int(cnt or 0)))
-            out.append('lcp_alerts_open{severity="all"} %d' % total_open)
-            out.append("# HELP lcp_alert_oldest_open_timestamp_seconds Firing time of the oldest still-firing alert (0 = none)")
-            out.append("# TYPE lcp_alert_oldest_open_timestamp_seconds gauge")
-            ts = 0.0
-            if oldest and oldest[0]:
-                try:
-                    from datetime import datetime as _dt
-                    ts = _dt.fromisoformat(str(oldest[0])).timestamp()
-                except Exception:
-                    ts = 0.0
-            out.append("lcp_alert_oldest_open_timestamp_seconds %.3f" % ts)
+            out.extend(self._alert_metric_lines(self.engine))
         except Exception:
             pass
 
         # Breaker / provider health: the "6.5-hour wedged worker" class. One series per
         # (provider, profile) so a single dead lane cannot hide inside a healthy total.
         try:
-            from ..api.models import ProviderHealth as _PH
-            with get_session(self.engine) as s:
-                ph_rows = s.query(_PH).all()
-            out.append("# HELP lcp_breaker_open Provider circuit breaker is open (1) or closed (0)")
-            out.append("# TYPE lcp_breaker_open gauge")
-            out.append("# HELP lcp_consecutive_failures Consecutive failures recorded for the provider lane")
-            out.append("# TYPE lcp_consecutive_failures gauge")
-            for r in ph_rows:
-                prov = (r.provider or "unknown").replace('"', "")
-                prof = (r.profile or "").replace('"', "")
-                is_open = 1 if (r.status or "") in ("dead", "degraded") else 0
-                fails = int(r.consecutive_failures or 0)
-                lbl = '{provider="%s",profile="%s"}' % (prov, prof)
-                out.append("lcp_breaker_open%s %d" % (lbl, is_open))
-                out.append("lcp_consecutive_failures%s %d" % (lbl, fails))
+            out.extend(self._breaker_metric_lines(self.engine))
         except Exception:
             pass
 

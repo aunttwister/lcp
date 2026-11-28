@@ -32,6 +32,51 @@ _ERROR_WEIGHTS = {
 }
 
 
+# Operator GO 2026-11-28: the /metrics breaker lines carry a `reason` label so
+# Grafana can tell a funding/entitlement state (record only, never page) from a
+# real provider fault (page). Classified from the persisted `last_failure_reason`
+# text — the same vocabulary the raise-sites already produce — instead of a
+# hard-coded provider name list, which misread opencode's subscription rejection
+# as a provider fault on 2026-11-28. Order matters: funding before auth, because
+# vendor messages routinely mention both ("rejected auth ... subscription is
+# required") and the actionable class is the entitlement one.
+_REASON_HINTS = (
+    ("funding", (
+        "insufficient account funds", "insufficient funds", "insufficient balance",
+        "insufficient credits", "insufficient credit", "out of credits", "no credits",
+        "no credit", "payment required", "billing", "quota",
+    )),
+    ("entitlement", (
+        "subscription is required", "subscription required", "entitlement",
+        "account is not active", "permission_error",
+    )),
+    ("auth", (
+        "invalid api key", "incorrect api key", "invalid_api_key", "unauthorized",
+        "authentication", "rejected auth",
+    )),
+    ("rate_limit", ("rate limit", "rate_limit", "429", "too many requests")),
+    ("unavailable", ("model is unavailable", "model not found", "model_not_found",
+                     "does not exist", "no such model", "unsupported model")),
+)
+
+
+def classify_reason(error_reason: str | None) -> str:
+    """Map a provider failure text onto one coarse reason class.
+
+    Returns one of: funding, entitlement, auth, rate_limit, unavailable,
+    server_error, unknown. A vendor that rephrases its message degrades to
+    `server_error` (page-worthy), never silently to funding — misclassifying a
+    real fault as quiet is the worse failure mode.
+    """
+    low = (error_reason or "").lower()
+    if not low:
+        return "unknown"
+    for reason, markers in _REASON_HINTS:
+        if any(marker in low for marker in markers):
+            return reason
+    return "server_error"
+
+
 def _provider_alert_key(provider: str, base_url: str, status: str) -> str:
     """Alert dedup key for a provider outage — per PROVIDER, not per profile.
 
