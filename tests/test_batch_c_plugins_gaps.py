@@ -105,6 +105,8 @@ class TestOpenCodePluginGaps:
             assert p.fetch_balance() is None  # a mock is not a credential
 
         with patch.object(p, "_token", return_value="oc_sk_key"), \
+             patch("src.api.cost_plugins.console_oauth.current_access_token",
+                   return_value="sess"), \
              patch("src.api.cost_plugins.opencode_api.fetch_account_credits",
                    side_effect=oa.ConsoleApiError(503, "/api/billing/status",
                                                   "Unavailable")):

@@ -464,6 +464,18 @@ class OpenCodeCostPlugin(CostPlugin):
                 logger.debug("opencode_not_configured")
                 return None  # plugin "doesn't support balance" → stays quiet
 
+            if not any(source == "session" for _, source in creds):
+                # Operator decision 2026-11-28: the console credential is
+                # decommissioned.  Credits/budgets are person-only on this
+                # console, and the operator does not want a person session in
+                # the credential store — so a key-only store reports nothing
+                # here instead of logging a permanent 403.  The cache row is
+                # cleared, the UI renders no credits card, and usage/cost
+                # tracking keeps running on the key.  Re-authorising a console
+                # session later re-enables this read with no further change.
+                logger.info("opencode_credits_decommissioned")
+                return None
+
             failures: list[tuple[str, int]] = []
             for cred, source in creds:
                 try:
@@ -645,11 +657,12 @@ class OpenCodeCostPlugin(CostPlugin):
             return {
                 "_error": "auth_failed",
                 "detail": (
-                    "OpenCode credits need a console session (one-time "
-                    "browser approval): run "
-                    "`python -m api.cost_plugins.console_oauth start`. The "
-                    "credits and budgets routes are person-only and refuse "
-                    "every API key, so a key cannot substitute here."
+                    "OpenCode usage is not configured: paste an API key "
+                    "(Console -> Keys, Expiration: Never) on the Providers "
+                    "page to read usage. Credits additionally need a console "
+                    "session, which is decommissioned by operator decision "
+                    "(2026-11-28) — the credits and budgets routes are "
+                    "person-only and refuse every API key."
                 ),
             }
 

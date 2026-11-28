@@ -257,13 +257,30 @@ class TestOpenCodeFetchBalance:
                    return_value=""):
             assert plugin.fetch_balance() is None
 
-    def test_403_is_a_person_only_verdict_not_a_dead_credential(self, plugin):
-        """403 must name the real console control, not a key permission that does
-        not exist: the vocabulary is only `Inference only` | `All`."""
+    def test_key_only_store_is_decommissioned_quiet(self, plugin):
+        """Operator decision 2026-11-28: no console session in the store means
+        credits are decommissioned — return None (the cache row is cleared and
+        the UI renders no card) instead of a permanent 403 warning.  Usage and
+        cost tracking are unaffected: they never needed the session."""
         from src.api.cost_plugins.opencode_api import ConsoleApiError
         with patch.object(plugin, "_token", return_value="oc_sk_inference"), \
              patch("src.api.cost_plugins.console_oauth.current_access_token",
                    return_value=""), \
+             patch("src.api.cost_plugins.opencode_api.fetch_account_credits",
+                   side_effect=AssertionError(
+                       "key-only store must not attempt the credits read")):
+            assert plugin.fetch_balance() is None
+
+    def test_403_is_a_person_only_verdict_not_a_dead_credential(self, plugin):
+        """403 must name the real console control, not a key permission that does
+        not exist: the vocabulary is only `Inference only` | `All`.
+
+        A session credential is required to reach this path at all — a key-only
+        store is decommissioned (see above) and never attempts the read."""
+        from src.api.cost_plugins.opencode_api import ConsoleApiError
+        with patch.object(plugin, "_token", return_value="oc_sk_inference"), \
+             patch("src.api.cost_plugins.console_oauth.current_access_token",
+                   return_value="session_token"), \
              patch("src.api.cost_plugins.opencode_api.fetch_account_credits",
                    side_effect=ConsoleApiError(403, "u", "Forbidden", "")):
             result = plugin.fetch_balance()
@@ -280,7 +297,7 @@ class TestOpenCodeFetchBalance:
         from src.api.cost_plugins.opencode_api import ConsoleApiError
         with patch.object(plugin, "_token", return_value="oc_sk_inference"), \
              patch("src.api.cost_plugins.console_oauth.current_access_token",
-                   return_value=""), \
+                   return_value="session_token"), \
              patch("src.api.cost_plugins.opencode_api.fetch_account_credits",
                    side_effect=ConsoleApiError(401, "u", "Unauthorized", "")):
             result = plugin.fetch_balance()

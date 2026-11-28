@@ -241,10 +241,13 @@ def test_fetch_balance_is_quiet_without_any_credential(monkeypatch):
 
 
 def test_fetch_balance_names_the_key_fix_when_every_credential_fails(monkeypatch):
-    """No readable credential → the actionable message names the console key, not a dead cookie."""
+    """No readable credential → the actionable message names the console key, not a dead cookie.
+
+    A session fallback is present: a key-only store is decommissioned (returns
+    None before any attempt) and never reaches this failure path."""
     plugin = OpenCodeCostPlugin()
     monkeypatch.setattr(plugin, "_token", lambda **kw: "oc_sk_all", raising=False)
-    monkeypatch.setattr(co, "current_access_token", lambda force_refresh=False: "")
+    monkeypatch.setattr(co, "current_access_token", lambda force_refresh=False: "sess")
     from src.api.cost_plugins import opencode_api as oa
 
     def unauthorized(token, org_id=None):
