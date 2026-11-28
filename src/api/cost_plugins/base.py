@@ -196,6 +196,22 @@ class CostPlugin(ABC):
 
     # ── Balance / credit check ─────────────────────────────────────────────
 
+    def supports_balance(self) -> bool:
+        """Declare whether this plugin can read a balance at this moment.
+
+        ``fetch_balance`` returning ``None`` has two different meanings to the
+        cache: "supported, just no data right now" (which becomes a
+        ``cache_pending`` error card) and "this provider does not expose a
+        balance" (which stays quiet).  A plugin whose balance read is switched
+        off for a runtime reason — no credential that could ever answer, an
+        operator decommissioning it — overrides this to ``False`` so the cache
+        treats it exactly like a provider with no balance endpoint.
+
+        Default ``True``: a subclass that defines ``fetch_balance`` is assumed
+        to expose one.
+        """
+        return True
+
     def fetch_balance(self) -> Optional[dict]:
         """Fetch current account balance / remaining credits.
 

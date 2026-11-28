@@ -412,6 +412,23 @@ class OpenCodeCostPlugin(CostPlugin):
 
     # ── Balance / available credits (from OpenCode billing page) ─────────
 
+    def supports_balance(self) -> bool:
+        """Credits need a person-only console session the operator decommissioned.
+
+        Operator decision 2026-11-28: no person session in the credential store.
+        Credits/budgets are person-only on this console, so a key-only store can
+        never answer this read at any permission level.  Reporting ``False``
+        keeps the cache and the UI quiet (no ``cache_pending`` card, no
+        permanent 403) instead of advertising a support it cannot deliver.
+
+        A stored console session flips this back to ``True`` — re-authorising
+        one re-enables the credits card with no code change.
+        """
+        try:
+            return any(source == "session" for _, source in self._console_credentials())
+        except Exception:  # noqa: BLE001 — a broken store must not advertise credits
+            return False
+
     def fetch_balance(self) -> Optional[dict]:
         """Fetch available credits from the OpenCode console.
 

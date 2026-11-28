@@ -96,6 +96,33 @@ class TestPluginSupports:
         assert plugin_supports(FakeNoSubPlugin(), "balance") is True
         assert plugin_supports(None, "subscription") is False
 
+    def test_balance_can_be_switched_off_at_runtime(self):
+        """A plugin may declare its balance read unavailable right now.
+
+        Deleting the cache row is not enough: a *supported* kind with no row
+        renders as a ``cache_pending`` error card.  A plugin whose balance read
+        cannot be answered (no credential that could ever answer it, an
+        operator decommissioning it) must report unsupported so the cache and
+        the payloads stay quiet.  Subscription must be unaffected.
+        """
+        class Decommissioned(FakeNoSubPlugin):
+            def supports_balance(self):
+                return False
+
+            def fetch_subscription(self):
+                return {"monthly_pct": 1.0}
+
+        p = Decommissioned()
+        assert plugin_supports(p, "balance") is False
+        assert plugin_supports(p, "subscription") is True
+
+    def test_a_broken_support_probe_does_not_hide_the_kind(self):
+        class Exploding(FakeNoSubPlugin):
+            def supports_balance(self):
+                raise RuntimeError("store down")
+
+        assert plugin_supports(Exploding(), "balance") is True
+
 
 class TestRefreshBasics:
     def test_missing_entry_is_scraped(self, engine):

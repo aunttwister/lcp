@@ -67,13 +67,26 @@ def plugin_supports(plugin: Optional[CostPlugin], kind: str) -> bool:
 
     Uses method identity against the base class so we never have to call the
     live fetcher just to know whether a provider supports a kind.
+
+    ``balance`` also honours ``plugin.supports_balance()``: a plugin whose
+    balance read is switched off for a runtime reason (no credential that
+    could ever answer, an operator decommissioning it) reports ``False`` here,
+    so the cache and the endpoint payloads treat it exactly like a provider
+    with no balance endpoint instead of surfacing a ``cache_pending`` card.
     """
     if plugin is None:
         return False
     method = KIND_METHODS.get(kind)
     if not method:
         return False
-    return getattr(type(plugin), method) is not getattr(CostPlugin, method)
+    if getattr(type(plugin), method) is getattr(CostPlugin, method):
+        return False
+    if kind == "balance":
+        try:
+            return bool(plugin.supports_balance())
+        except Exception:  # noqa: BLE001 — a broken probe must not hide the kind
+            return True
+    return True
 
 
 # ═══════════════════════════════════════════════════════════════════════════

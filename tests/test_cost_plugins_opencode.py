@@ -271,6 +271,29 @@ class TestOpenCodeFetchBalance:
                        "key-only store must not attempt the credits read")):
             assert plugin.fetch_balance() is None
 
+    def test_supports_balance_tracks_the_decommission(self, plugin):
+        """A key-only store must report balance UNSUPPORTED, not merely empty.
+
+        Returning None from ``fetch_balance`` is not enough on its own: the
+        cache maps a *supported* kind with no row to ``cache_pending`` and the
+        UI renders that as another warning card.  ``supports_balance`` is what
+        makes the whole read quiet; a stored session flips it back to True.
+        """
+        with patch.object(plugin, "_token", return_value="oc_sk_inference"), \
+             patch("src.api.cost_plugins.console_oauth.current_access_token",
+                   return_value=""):
+            assert plugin.supports_balance() is False
+        with patch.object(plugin, "_token", return_value="oc_sk_inference"), \
+             patch("src.api.cost_plugins.console_oauth.current_access_token",
+                   return_value="session_token"):
+            assert plugin.supports_balance() is True
+
+    def test_supports_balance_is_false_when_the_store_breaks(self, plugin):
+        """A broken credential store must not advertise credits."""
+        with patch.object(plugin, "_console_credentials",
+                          side_effect=RuntimeError("db locked")):
+            assert plugin.supports_balance() is False
+
     def test_403_is_a_person_only_verdict_not_a_dead_credential(self, plugin):
         """403 must name the real console control, not a key permission that does
         not exist: the vocabulary is only `Inference only` | `All`.
