@@ -60,3 +60,5 @@ data/*.json
 # QA runtime logs - written by the QA run; the results*.json
 # beside them are artifacts and stay tracked.
 qa/*.log
+# Per-instance OIDC credentials (secrets)
+.env.*-oidc

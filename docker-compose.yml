@@ -33,6 +33,7 @@ services:
       - ${LCP_HOST_CRON_OPS_DIR:?set LCP_HOST_CRON_OPS_DIR in host-paths.env}:/app/cron-ops:rw
     env_file:
       - .env
+      - .env.prod-oidc
     environment:
       - COST_DB=/app/data/costs.db
       - LISTEN_PORT=8734
