@@ -14,21 +14,38 @@
 .alerts-table tbody tr { transition: background 0.1s; cursor: pointer; }
 .alerts-table tbody tr:hover { background: hsl(var(--card) / 0.6); }
 .alerts-table .mono { font-family: 'SF Mono', Monaco, monospace; font-size: 0.72rem; }
-.badge-sev { display: inline-block; padding: 0.12rem 0.45rem; border-radius: 3px; font-size: 0.65rem; font-weight: 600; text-transform: uppercase; }
-.badge-info { background: #1e3a5f; color: #93c5fd; }
-.badge-warning { background: #5c4a00; color: #fde047; }
-.badge-critical { background: #7f1d1d; color: #fca5a5; }
+/* Severity and status capsules — ONE geometry for both columns.
+   As inline-block the 5.2px shape glyph plus its margin tipped "critical",
+   "warning" and "resolved" onto a second line inside the ~78px Severity
+   column, so those pills rendered 37px tall against 20px for "info" and the
+   table's row heights were 36 / 37 / 52px. An inline-FLEX label cannot wrap,
+   so the pill is one line at any column width. */
+.badge-sev {
+  display: inline-flex; align-items: center; gap: 0.34em;
+  padding: 0.18rem 0.5rem; border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 0.65rem; font-weight: 600; line-height: 1;
+  letter-spacing: 0.03em; text-transform: uppercase; white-space: nowrap;
+}
+/* Tinted fill + hairline border in the same hue, on the theme tokens rather
+   than hand-picked hexes: the label reaches 4.8:1 or better against its OWN
+   fill (a solid saturated block only reached ~3:1 on the dark ones). */
+.badge-info     { color: hsl(190 80% 50%);           background: hsl(190 80% 50% / 0.13); border-color: hsl(190 80% 50% / 0.34); }
+.badge-warning  { color: hsl(var(--amber-fg));       background: hsl(var(--amber-fg) / 0.13); border-color: hsl(var(--amber-fg) / 0.34); }
+.badge-critical { color: hsl(var(--red-fg));         background: hsl(var(--red-fg) / 0.13); border-color: hsl(var(--red-fg) / 0.34); }
 /* FIRING is a state, not a severity: it used critical-red and every INFO row
-   read as an emergency. Amber outline keeps "attention" without spending red,
-   which stays reserved for critical severity. */
-.badge-firing { background: hsl(38 90% 20% / 0.55); color: #fde047; border: 1px solid rgb(253 224 71 / 0.35); }
-.badge-resolved { background: #14532d; color: #86efac; }
+   read as an emergency. Amber keeps "attention" without spending red, which
+   stays reserved for critical severity. */
+.badge-firing   { color: hsl(var(--amber-fg));       background: hsl(var(--amber-fg) / 0.13); border-color: hsl(var(--amber-fg) / 0.34); }
+.badge-resolved { color: hsl(var(--green-fg));       background: hsl(var(--green-fg) / 0.13); border-color: hsl(var(--green-fg) / 0.34); }
 /* Shape prefixes: severity survives a monochrome / colour-blind render.
-   Pure CSS shapes — the \2139 info glyph renders as "⅂" in some fonts. */
-.badge-sev::before { content: ""; display: inline-block; width: 0.5em; height: 0.5em; margin-right: 0.32em; vertical-align: middle; }
-.badge-info::before { border: 1px solid currentColor; border-radius: 50%; }
-.badge-warning::before { background: currentColor; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
-.badge-critical::before { background: currentColor; border-radius: 50%; }
+   Pure CSS shapes — the \2139 info glyph renders as "⅂" in some fonts.
+   SEVERITY ONLY: the status pills used to inherit a transparent 8.5px stub —
+   invisible dead space at the head of every "firing" / "resolved" pill. */
+.badge-sev::before { content: ""; flex: none; width: 0.5em; height: 0.5em; border-radius: 50%; background: currentColor; }
+.badge-info::before { background: transparent; border: 1px solid currentColor; }
+.badge-warning::before { border-radius: 0; background: currentColor; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.badge-firing::before, .badge-resolved::before { content: none; }
 .alert-detail { display: none; background: hsl(var(--card)); padding: 0.75rem 1rem; margin-top: 0.25rem; border-left: 3px solid hsl(var(--primary)); border-radius: 0 var(--radius) var(--radius) 0; font-size: 0.75rem; }
 .alert-detail.open { display: block; }
 .alert-detail pre { background: hsl(var(--background)); padding: 0.5rem 0.75rem; border-radius: var(--radius); overflow-x: auto; font-size: 0.7rem; white-space: pre-wrap; word-break: break-word; margin-top: 0.25rem; }
