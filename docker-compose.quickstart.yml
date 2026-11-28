@@ -1,0 +1,65 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# SELF-CONTAINED QUICK START — evaluating LCP or running it on one machine.
+#
+#   cp .env.example .env          # set LCP_ADMIN_TOKEN and LCP_SECRET_KEY
+#   docker compose -f docker-compose.quickstart.yml up -d
+#   open http://localhost:8734
+#
+# Requires nothing from the host except Docker. State lives in two named
+# volumes, so there are no host paths to create and no permissions to get
+# right. Delete the volumes and the install is gone.
+#
+# docker-compose.yml is the OTHER file and is not this one: it bind-mounts a
+# live task tree, agent profiles and a cron spool — all named by required
+# environment variables — because it runs an existing on-disk agent estate.
+# Use that one only if the Work / Fleet / Cron pages should read a real estate;
+# see "Estate deployment" in DEPLOY.md.
+# ─────────────────────────────────────────────────────────────────────────────
+services:
+  lcp:
+    build:
+      context: .
+      args:
+        WITH_ROUTER: ${WITH_ROUTER:-0}
+        WITH_MEMORY: ${WITH_MEMORY:-0}
+        WITH_BENCH: ${WITH_BENCH:-0}
+    # Alternative to building: pin an image instead.
+    #   image: ghcr.io/aunttwister/simple-lcp:latest
+    #
+    # No container_name on purpose: a fixed name makes a second instance on the
+    # same host impossible ("/lcp is already in use"). Use `-p <name>` or
+    # COMPOSE_PROJECT_NAME to run more than one.
+    restart: unless-stopped
+    ports:
+      - "${LCP_PORT:-8734}:8734"
+    volumes:
+      # SQLite database, tiktoken vocabulary cache, uploaded avatars and (only
+      # if LCP_SECRET_KEY is unset) the fallback secret key. This one volume is
+      # the whole state of the install.
+      - lcp-data:/app/data
+      # Optional modules install here (semantic router, memory backend,
+      # LiveBench). A cache: safe to lose, expensive to re-download.
+      - lcp-modules:/opt/lcp-modules
+    env_file:
+      - .env
+    environment:
+      - COST_DB=/app/data/costs.db
+      - LISTEN_PORT=8734
+      - TIKTOKEN_CACHE_DIR=/app/data/tiktoken_cache
+      - LCP_MODULES_DIR=/opt/lcp-modules
+      # LCP_SECRET_KEY and LCP_ADMIN_TOKEN come from .env (env_file above), NOT
+      # from here. `environment:` overrides `env_file`, so interpolating a
+      # secret here makes it empty — and an empty LCP_SECRET_KEY makes every
+      # stored provider credential undecryptable. env_file is the single source.
+    healthcheck:
+      # /health is in the public allow-list by design, so it needs no token.
+      # It reports loaded profiles and provider health, never a secret.
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8734/health',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  lcp-data:
+  lcp-modules:

@@ -76,7 +76,12 @@ services:
       - ${LCP_HOST_CRON_OPS_DIR:?set LCP_HOST_CRON_OPS_DIR in .env}:/app/cron-ops:rw
     env_file:
       - .env
-      - .env.staging-oidc
+      # Per-instance OIDC block. `required: false` so a fresh clone starts
+      # without it: without the flag, Compose aborts with
+      # `env file .env.staging-oidc not found` before it ever reads the compose
+      # file. Copy `.env.oidc.example` to this name to turn on SSO.
+      - path: .env.staging-oidc
+        required: false
     environment:
       - COST_DB=/app/data/costs.db
       - LISTEN_PORT=8734
