@@ -50,14 +50,32 @@ def _execute(conn, sql, params=()):
 
 
 def _existing(conn) -> set:
-    """Columns already on the table."""
+    """Columns already on the table, or an empty set when the table is absent.
+
+    A fresh install reaches this migration before ``Base.metadata.create_all`` has run
+    (the Dockerfile runs ``alembic upgrade head`` first, and ``src/main.py`` creates the
+    tables afterwards), so ``routing_decisions`` does not exist yet. ``PRAGMA
+    table_info`` on a missing table returns no rows rather than raising, so an empty set
+    is the honest signal — and the columns must then be skipped, not added: ``create_all``
+    will build the table with both columns already in the model. Measured 2026-11-28 on a
+    clean volume: without this the container crash-loops on
+    ``no such table: routing_decisions``. Migrations 025 and 026 guard the same way.
+    """
     rows = _execute(conn, f"PRAGMA table_info({_TABLE})").fetchall()
     return {r[1] for r in rows}
+
+
+def _table_exists(conn) -> bool:
+    """True when the table is present at all."""
+    return bool(_execute(conn, f"PRAGMA table_info({_TABLE})").fetchall())
 
 
 def upgrade(conn=None):
     """Add the two columns. Idempotent: an upgrade may be retried after a crash."""
     conn = conn or op.get_bind()
+    if not _table_exists(conn):
+        # Fresh database: create_all builds the table with both columns from the model.
+        return
     have = _existing(conn)
     for col in _COLUMNS:
         if col not in have:
@@ -66,6 +84,8 @@ def upgrade(conn=None):
 
 def downgrade(conn=None):
     conn = conn or op.get_bind()
+    if not _table_exists(conn):
+        return
     have = _existing(conn)
     for col in _COLUMNS:
         if col in have:

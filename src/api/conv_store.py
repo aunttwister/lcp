@@ -337,10 +337,17 @@ def list_conversations(params: Optional[dict[str, Any]] = None) -> dict[str, Any
 
     Reads only LCP's own tables — this is the query behind the history table, and
     it must not depend on the Hermes schema it was migrated from.
+
+    ``ensure_store()`` runs first on purpose: this is a READ, and the tables used to
+    be created only by the first write. On a fresh install with no traffic yet, the
+    dashboard's Conversations page therefore raised ``no such table: conversations``
+    and rendered that string to the operator. A read path must not depend on a write
+    having happened; the call is cheap and idempotent. Measured 2026-11-28.
     """
     from ..ui import tables
 
     params = params or {}
+    ensure_store()
     profile_filter = str(params.get("profile") or "").strip()
     q = str(params.get("q") or "").strip()
 

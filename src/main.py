@@ -139,6 +139,18 @@ def main():
     assert db_path is not None
     engine = get_engine(db_path)
     Base.metadata.create_all(engine)
+    # The conversation store is deliberately not a SQLAlchemy model — it is plain
+    # sqlite3 (conv_store), and `conversations` is owned by
+    # work_conversations.ensure_schema(). Both only ran lazily on the first WRITE, so a
+    # fresh install whose dashboard was opened before any traffic rendered
+    # "no such table: conversations" on the Conversations page. Ensure them at boot
+    # instead: the read path must not depend on a write having happened first.
+    # Measured 2026-11-28 on a clean volume.
+    try:
+        from .api import conv_store
+        conv_store.ensure_store()
+    except Exception:  # noqa: BLE001 — a broken store must not stop the gateway
+        logger.warning("conv_store_boot_schema_failed", error=True)
     t0 = _startup_step("db_init", t0)
     logger.info("db_initialized", path=db_path)
 
