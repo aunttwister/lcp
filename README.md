@@ -24,6 +24,7 @@ dependency, no Postgres, no Redis.
 - [Tests](#tests)
 - [Status](#status)
 - [License](#license)
+- [Deploying and operating](#deploying-and-operating)
 
 ---
 
@@ -50,15 +51,21 @@ Everything in the app is either **that**, or a view over what happened.
 
 ## Pages
 
+The navigation is these eight pages. Every one of them returns 200 for a logged-in admin.
+
 | page | what it shows |
 |---|---|
-| **Profiles** | the profiles, the API keys scoped to them, their cron jobs, their work-layer paths |
-| **Models** | the capability matrix, the model registry, and where models come from |
+| **Profiles** | the profiles, their provider/model pool, intents and tool policy, the API keys scoped to them |
+| **Routing definitions** | the intent taxonomy and the board decisions the dynamic router ranks against |
+| **Providers** | the providers, their type, credentials and live health |
 | **Activity** | the request / cost / token overview and every log realm |
+| **Conversations** | every captured conversation, with per-turn tokens and cost |
 | **Usage** | spend per provider, live balances, the scrape cache |
 | **Alerts** | alerts and budgets by subject (provider · profile · API key) |
-| **Setup** | install wizard and module configuration |
-| **Tasks** / **Fleet** | the work module: task tree and machines |
+| **Settings** | estate-level switches |
+
+`/models`, `/logs`, `/in-progress` and `/work/*` are legacy URLs kept as redirects so old
+bookmarks land somewhere true.
 
 ## How a request is handled
 
@@ -88,16 +95,17 @@ inside the app.
 
 ## Optional modules
 
-The default image is lean. Modules install from the **Setup** page into `LCP_MODULES_DIR`
+The default image is lean. Modules install at runtime into `LCP_MODULES_DIR`
 (default `/opt/lcp-modules`), each in its own directory, where they survive container recreation.
 
 | module | what it adds |
 |---|---|
-| `router` | in-process semantic task classifier (sentence-transformers) |
+| `router` | in-process semantic task classifier (fastembed/ONNX, bge-small-en-v1.5) |
 | `memory` | per-profile semantic memory backend (LanceDB) |
 
 Build args `WITH_ROUTER=1` / `WITH_MEMORY=1` bake a module into the image instead of installing it
-at runtime.
+at runtime. Baking `router` adds roughly 400 MB (fastembed + ONNX runtime, no torch); `memory`
+adds LanceDB.
 
 ## Clients
 
@@ -111,26 +119,67 @@ at runtime.
 
 ## Quick start
 
+Two compose files ship here. Pick by what you have.
+
+**Standalone** — nothing but Docker. Uses named volumes, needs no host paths:
+
 ```bash
 git clone https://github.com/aunttwister/simple-lcp.git
 cd simple-lcp
-
 cp .env.example .env
-# edit .env: set LCP_SECRET_KEY (encrypts the provider keys stored in the DB)
-# provider API keys are added in the dashboard: Providers -> Configuration
 
-docker compose up -d            # http://localhost:8734
+# set both required values in .env
+python3 -c "import secrets; print(secrets.token_hex(32))"      # -> LCP_ADMIN_TOKEN
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"  # -> LCP_SECRET_KEY
+
+docker compose -f docker-compose.quickstart.yml up -d
+# -> http://localhost:8734  ·  log in with your LCP_ADMIN_TOKEN
 ```
 
-Send a request — the bare `/v1` paths use the default profile, `/<profile>/...` targets a named one:
+`/health` returning `{"status": "ok", ...}` means the gateway is up. The two required values are
+not optional: without `LCP_ADMIN_TOKEN` the process refuses to start rather than serve the
+dashboard to anyone who can reach the port.
+
+**Estate** — when there is an existing on-disk agent estate (a task tree, harness profiles, a
+cron spool) the dashboard should read. `docker-compose.yml` bind-mounts those by absolute host
+path, so it needs six variables and will not guess them:
+
+```bash
+cat > host-paths.env <<'EOF'
+LCP_HOST_DATA_DIR=/srv/lcp/data
+LCP_HOST_MODULES_DIR=/srv/lcp/modules
+LCP_HOST_WORK_TREE=/srv/agent-estate/tasks
+LCP_HOST_PROFILES_DIR=/srv/agent-estate/profiles
+LCP_HOST_SHARED_SKILLS=/srv/agent-estate/skills
+LCP_HOST_CRON_OPS_DIR=/srv/lcp/cron-ops
+EOF
+docker compose --env-file host-paths.env up -d --build
+```
+
+Omitting the file fails loudly (`required variable LCP_HOST_DATA_DIR is missing a value`) rather
+than mounting an empty directory, because an empty mount renders as "no data" and is
+indistinguishable from a genuinely empty estate.
+
+Then add a provider (**Providers → Add**, with its API base URL and key) and send a request —
+the bare `/v1` paths use the default profile, `/<profile>/...` targets a named one:
 
 ```bash
 curl http://localhost:8734/l2/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model": "deepseek-v4-pro",
+  -H "Authorization: Bearer lcp-..." \
+  -d '{"model": "your-model-name",
        "messages": [{"role": "user", "content": "Hello!"}],
        "max_tokens": 50}'
 ```
+
+The proxy surface authenticates with a per-profile API key, never with the admin session cookie.
+Issue one from **Profiles → API keys**.
+
+Deploying it, configuring a provider, or operating an estate: **[DEPLOY.md](DEPLOY.md)** carries the
+full sequence, the two compose shapes, the mount table and every failure mode with its fix.
+
+Contributing code: **[AGENTS.md](AGENTS.md)** carries the rules an AI coding agent needs — the test
+contract, commit format, and how a UI change is actually verified.
 
 ## Configuration
 
@@ -143,11 +192,35 @@ Environment variables needed to bootstrap:
 
 | var | default | purpose |
 |---|---|---|
-| `LCP_SECRET_KEY` | — | encrypts stored provider credentials (required; if unset a key is generated at `data/.lcp_secret_key`) |
+| `LCP_ADMIN_TOKEN` | — | **required**; the admin token. Unset ⇒ the process refuses to start (see `LCP_ALLOW_ANONYMOUS_ADMIN` below). |
+| `LCP_SECRET_KEY` | — | encrypts stored provider credentials and derives the session-cookie key. If unset a key is generated at `data/.lcp_secret_key` inside the volume. |
 | `COST_DB` | `/app/data/costs.db` | SQLite database |
 | `LISTEN_PORT` | `8734` | listen port |
 | `LCP_MODELS_PATHS` | `/v1/models,/models` | model-listing paths served per profile |
 | `LCP_MODULES_DIR` | `/opt/lcp-modules` | where optional modules install |
+| `LCP_ALLOW_ANONYMOUS_ADMIN` | — | **dev only.** Runs the admin surface with no token. Never set it on a reachable host. |
+| `LCP_SSRF_ALLOWLIST` | — | comma-separated CIDRs that provider `api_base` URLs may point at, e.g. `192.168.1.0/24` for a LAN inference box. Private ranges are refused by default. |
+| `LCP_EVIDENCE_SIGNING_KEY` | generated | key for signing exported evidence packs (`/export`). |
+| `LCP_ESTATE` | hostname | name recorded in an exported evidence pack. |
+
+Admin SSO (OIDC) is configured per **instance**, not per app — copy `.env.oidc.example` to the
+name the compose file reads and fill in all five values:
+
+### Running against a local model server (read this before the first 403)
+
+Provider `api_base` URLs are SSRF-checked, and **private address ranges are refused by default** —
+`10/8`, `172.16/12`, `192.168/16`, `127/8`, link-local and the IPv6 equivalents. A gateway
+pointed at Ollama, vLLM or llama.cpp on `http://192.168.x.y:...` or `http://host.docker.internal`
+fails with a destination-refused error until that range is allow-listed:
+
+```
+LCP_SSRF_ALLOWLIST=192.168.1.0/24
+```
+
+This is deliberate: the provider test and discovery endpoints fetch a URL the operator types in,
+so an unrestricted gateway is a request-forgery proxy into the local network. Allow-list the one
+CIDR the model server lives on, not `0.0.0.0/0`. Note that inside a container `localhost` is the
+container itself — use `host.docker.internal` (Docker Desktop) or the host's LAN address.
 
 ### Relay and stream-admission controls (2026-11-26 retry-storm fixes)
 
@@ -277,16 +350,37 @@ python3 -m pytest                 # unit suite (the integration marker is exclud
 python3 -m pytest -m integration  # tests that require a running server
 ```
 
-CI runs the suite on Python 3.11 and 3.12 — see `.github/workflows/ci.yml`.
+2,857 tests collect on a clean clone. CI runs the suite on Python 3.11 and 3.12 — see
+`.github/workflows/ci.yml`, which also runs `scripts/config-parity.py --seed` so a config that
+would break a deployment cannot pass green.
 
 ## Status
 
-`main` is the LCP v0.5.0 tree carried over in full, plus the first simplification milestones: the
-profile-first UI, per-profile intents with the routing margin gate, the strip of the duplicated
-transcript blobs, and the removal of the in-app benchmark runner. Commit history is the record of
-what changed and why.
+Early. The gateway path — auth, routing, tool policy, cost recording, streaming, failover, admin
+auth — is the part that has run in production continuously and is covered by the suite. The
+reporting surfaces around it are newer and still moving; a page that looks empty may be an empty
+estate rather than a bug, and the `Pages` table above is the current set, not a roadmap.
+
+`main` carries the LCP v0.5.0 tree plus the simplification work: the profile-first UI, per-profile
+intents with the routing margin gate, the removal of duplicated transcript blobs, and the removal
+of the in-app benchmark runner. Commit history is the record of what changed and why.
 
 ## License
 
 AGPL-3.0 — see [LICENSE](LICENSE). simple-lcp is a derived work of
 [LCP](https://github.com/aunttwister/lcp) by the same author.
+
+## Deploying and operating
+
+**[DEPLOY.md](DEPLOY.md)** — the deployment and operations manual. Both compose shapes and which
+one to pick, the required values and why they are required, the provider/first-request sequence,
+the SSRF allow-list for local model servers, per-instance OIDC, the mount table, Terraform /
+Kubernetes constraints, and a failure-mode table keyed by the error text you will actually see.
+
+**[AGENTS.md](AGENTS.md)** — the rules for changing this code, written for AI coding agents: the
+test contract, commit format, and how a UI change is verified. Kept at that filename because that
+is the name agents auto-read.
+
+Other docs: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md),
+[docs/DESIGN.md](docs/DESIGN.md), [docs/routing-design.md](docs/routing-design.md),
+[docs/semantic-routing.md](docs/semantic-routing.md), [CHANGELOG.md](CHANGELOG.md).

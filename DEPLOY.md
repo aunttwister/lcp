@@ -1,0 +1,273 @@
+# DEPLOY.md — deploying and operating LCP
+
+Every command marked `[VERIFIED]` was executed against a clean copy of this repository and its
+output checked. Anything unmarked is expected but unmeasured — treat it as a hypothesis and verify
+before relying on it.
+
+If you are an AI agent rather than a person, read `AGENTS.md` as well: it carries the rules for
+changing this code (test suite, commit format, UI verification) that this file leaves out.
+
+---
+
+## 0. What this software is
+
+LCP is a self-hosted gateway between an AI client and one or more model providers. A client calls
+a **profile-scoped** endpoint — `POST /<profile>/v1/chat/completions` — and the gateway decides
+which provider and model serve that request, applies the profile's tool permissions and spending
+rules, and records what happened. No cloud dependency, no Postgres, no Redis: one container, one
+port, one SQLite file.
+
+The unit of configuration is the **profile**, not the user. A profile owns a provider/model pool, a
+routing mode, a tool policy and a budget. Clients are pointed at a profile by changing a base URL.
+
+---
+
+## 1. Pick the deployment shape before running anything
+
+Two compose files ship here and they are **not** interchangeable. The first `docker compose up`
+fails differently depending on which you pick.
+
+| | `docker-compose.quickstart.yml` | `docker-compose.yml` |
+|---|---|---|
+| for | one machine, evaluation, single user | an existing on-disk agent estate |
+| storage | two named Docker volumes | host bind mounts you must create |
+| host paths needed | **none** | six required `LCP_HOST_*` variables |
+| failure if you pick wrong | — | `required variable LCP_HOST_DATA_DIR is missing a value` |
+
+**If the task says "deploy LCP" without naming an estate, use `docker-compose.quickstart.yml`.**
+It is the only one that works with nothing but Docker installed.
+
+---
+
+## 2. Standalone deployment — the exact sequence
+
+`[VERIFIED]` end to end on a clean copy of this tree.
+
+```bash
+git clone https://github.com/aunttwister/simple-lcp.git
+cd simple-lcp
+
+cp .env.example .env
+```
+
+Set **both** required values in `.env`. Generate them; do not invent them:
+
+```bash
+python3 -c "import secrets; print(secrets.token_hex(32))"      # -> LCP_ADMIN_TOKEN
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"  # -> LCP_SECRET_KEY
+```
+
+Then:
+
+```bash
+docker compose -f docker-compose.quickstart.yml up -d
+docker compose -f docker-compose.quickstart.yml ps     # expect: Up (healthy)
+curl -s http://localhost:8734/health                    # expect: {"status": "ok", ...}
+```
+
+`[VERIFIED]` `/health` returns 200 with a body shaped
+`{"status": "ok", "profiles": [...], "providers": {}}`. It is deliberately unauthenticated so
+healthchecks and load balancers can read it; it discloses profile names and provider health and
+nothing else. `/metrics` (Prometheus text) is unauthenticated for the same reason.
+
+Check for the healthy state rather than the running state: the container reports `starting` for
+roughly 20 seconds while migrations run, then `healthy`.
+
+### Do not skip the two required values
+
+`[VERIFIED]` With `LCP_ADMIN_TOKEN` unset, the container starts and then restart-loops:
+
+```
+startup_refused  reason=admin_auth_unconfigured
+LCP_ADMIN_TOKEN is not set. The LCP admin surface would be open to anyone who can
+reach the port, so the process refuses to start.
+```
+
+This is intentional. Do not work around it with `LCP_ALLOW_ANONYMOUS_ADMIN=1` on anything but a
+throwaway local container — that variable publishes the entire admin surface (provider
+credentials, spend, every stored key) to anyone who can reach the port.
+
+`[VERIFIED]` With `LCP_SECRET_KEY` unset, a key is generated at `/app/data/.lcp_secret_key` inside
+the volume. The container runs. But that key both encrypts the stored provider credentials and
+derives the admin session-cookie signing key, so losing it means every stored credential must be
+re-entered and every session is invalidated.
+
+### Log in
+
+`http://localhost:8734/admin`, and enter the `LCP_ADMIN_TOKEN` value. There is no username field
+and no default password. `[VERIFIED]` a successful login sets an `lcp_admin` cookie and redirects
+to `/`, after which all eight pages return 200.
+
+---
+
+## 3. First request
+
+The gateway is useless until a provider and a profile exist. There is no config file: settings live
+in the database (`settings` table) and are seeded on first boot from `SEED_CONFIG` in
+`src/api/config.py`.
+
+1. **Add a provider** — Providers → Add: name, `api_base` (the OpenAI-compatible base URL), the
+   models it serves, and its API key. The key is encrypted with `LCP_SECRET_KEY` and stored in
+   `provider_credentials`; the API never returns it in plaintext.
+2. **Test it.** The Test button issues a real request. A 4xx here is provider-side (key, model
+   name, base URL), not a gateway fault.
+3. **Point a profile at it** — Profiles → the profile → pool: the ordered `(provider, model)`
+   steps. The order is the static fallback order.
+4. **Issue a key** — Profiles → API keys. `[VERIFIED]` the proxy surface authenticates by API key
+   only; an admin cookie does not authorize a completions request.
+
+```bash
+curl http://localhost:8734/YOURPROFILE/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer lcp-..." \
+  -d '{"model": "YOUR-MODEL", "messages": [{"role":"user","content":"Hello"}], "max_tokens": 50}'
+```
+
+### If the provider is a local model server
+
+`[VERIFIED]` A provider `api_base` pointing into a private range is **refused by default**:
+
+```
+{"error": "api_base not allowed: destination '192.168.1.10' resolves to non-public address 192.168.1.10"}
+```
+
+Provider test and discovery fetch a URL the operator types in, so an unrestricted gateway would be
+a request-forgery proxy into the local network. Allow-list the one CIDR the model server lives on:
+
+```
+LCP_SSRF_ALLOWLIST=192.168.1.0/24
+```
+
+Never `0.0.0.0/0`. Inside a container `localhost` is the container itself — use the host's LAN
+address or `host.docker.internal` where that resolves.
+
+### Admin SSO (OIDC)
+
+Configured per **instance**, not per app — a shared `.env` would leak the prod redirect into
+staging and bounce logins to the wrong instance. Copy `.env.oidc.example` to the name the compose
+file reads and fill in all five values:
+
+```bash
+cp .env.oidc.example .env.prod-oidc      # docker-compose.yml
+cp .env.oidc.example .env.staging-oidc   # docker-compose.staging.yml
+```
+
+Both target files are gitignored and marked `required: false`, so an absent file is a normal,
+working state. All five values must be set together: a partial block refuses to start with "OIDC
+is partially configured" rather than half-working, because a half-configured identity provider is
+how people lock themselves out. The local admin token keeps working as break-glass.
+
+---
+
+## 4. Estate deployment
+
+Only when an existing on-disk estate (task tree, harness profiles, cron spool) should be readable
+from the dashboard.
+
+```bash
+cat > host-paths.env <<'EOF'
+LCP_HOST_DATA_DIR=/srv/lcp/data
+LCP_HOST_MODULES_DIR=/srv/lcp/modules
+LCP_HOST_WORK_TREE=/srv/agent-estate/tasks
+LCP_HOST_PROFILES_DIR=/srv/agent-estate/profiles
+LCP_HOST_SHARED_SKILLS=/srv/agent-estate/skills
+LCP_HOST_CRON_OPS_DIR=/srv/lcp/cron-ops
+EOF
+docker compose --env-file host-paths.env up -d --build
+```
+
+Why these are required rather than defaulted: `[VERIFIED]` omitting the file produces
+`required variable LCP_HOST_DATA_DIR is missing a value`. A default would mount an empty directory
+and the pages would render "no data", which is indistinguishable from a genuinely empty estate.
+
+**Which mounts are actually read today — do not assume all six are load-bearing.**
+
+| variable | mount target | readers in `src/` | notes |
+|---|---|---|---|
+| `LCP_HOST_DATA_DIR` | `/app/data` | 6 | the real state: SQLite, tiktoken cache, avatars |
+| `LCP_HOST_MODULES_DIR` | `/opt/lcp-modules` | 5 | optional-module install target |
+| `LCP_HOST_PROFILES_DIR` | `/app/profiles` | 2 | read via `LCP_PROFILES_DIR`; the Profiles page |
+| `LCP_HOST_WORK_TREE` | `/app/work-tree` | **0** | reserved; the Work surface was cut (CUR-222) |
+| `LCP_HOST_SHARED_SKILLS` | `/root/hermes-work/shared-skills` | **0** | reserved; nothing links to it any more |
+| `LCP_HOST_CRON_OPS_DIR` | `/app/cron-ops` | **0** | reserved; the Cron tab redirects to `/profiles` |
+
+`[VERIFIED]` by grep over `src/` for each mount target: three of the six have zero readers. They
+are harmless to create empty — set them to any directory — but do not build a feature on the
+assumption that the work tree or cron spool is consumed. `/work/cron` and `/work/config`
+`[VERIFIED]` both 302 to `/profiles`.
+
+**Mount semantics that must not be relaxed:**
+
+- `LCP_HOST_PROFILES_DIR` is mounted **read-only**. The property enforced is structural: a
+  dashboard showing what agents did must not be able to change what was recorded. Do not add `:rw`
+  to make a feature work; fix the feature.
+- The shared-skills mount, when used, must be at the *same absolute path* on host and container,
+  because a profile's `skills/` may be a symlink to it. A different path leaves the link dangling.
+
+---
+
+## 5. Terraform / Ansible / Kubernetes
+
+There is no Helm chart and no Terraform module in this repo. If asked to produce one, encode these
+facts rather than inventing:
+
+- **One container, one port.** `8734/tcp` inside.
+- **No fixed container name.** `docker-compose.quickstart.yml` deliberately omits
+  `container_name`, because a fixed name forbids a second instance on the same host. `-p <name>`
+  or `COMPOSE_PROJECT_NAME` is how you run more than one.
+- **State is one directory:** `/app/data`, holding `costs.db` (SQLite), `tiktoken_cache/`,
+  `avatars/`, and possibly `.lcp_secret_key`. Back that up; nothing else is state.
+  `/opt/lcp-modules` is a cache — safe to lose, expensive to rebuild.
+- **Startup runs migrations:** `alembic upgrade head && python3 -m src.main`. Do not add a
+  separate migration job unless you also stop the app migrating, or two replicas race one SQLite
+  file.
+- **`replicas: 1`.** SQLite plus local caches means two replicas are two datasets. More than one
+  instance requires separate volumes, separate admin tokens, and no shared spend totals.
+- **Probes:** liveness `GET /health` (unauthenticated, expects 200). Readiness: the same, plus the
+  container reporting `healthy`.
+- **Secrets** come from the environment/secret store: `LCP_ADMIN_TOKEN`, `LCP_SECRET_KEY`,
+  `LCP_EVIDENCE_SIGNING_KEY` if evidence export is used. `LCP_SECRET_KEY` must be stable across
+  restarts.
+- **Optional build args:** `WITH_ROUTER=1` (~400 MB, fastembed/ONNX), `WITH_MEMORY=1` (LanceDB),
+  `WITH_BENCH=1` (LiveBench, large). Leave all three `0` unless asked.
+
+---
+
+## 6. Failure modes in the order you will meet them
+
+| symptom | cause | fix |
+|---|---|---|
+| `required variable LCP_HOST_DATA_DIR is missing a value` | used `docker-compose.yml` without `host-paths.env` | use the quickstart file, or create the six paths |
+| `env file .env.prod-oidc not found` | compose file lacking `required: false` | this tree marks both OIDC files optional; on an older checkout, `touch` the file |
+| `env file .env not found` | `.env` not created | `cp .env.example .env` |
+| restart loop, `startup_refused admin_auth_unconfigured` | `LCP_ADMIN_TOKEN` unset | set it in `.env`, never in `environment:` |
+| dashboard 401s or bounces to login after login succeeded | `LCP_SECRET_KEY` changed (session key is derived from it) | keep the key stable; re-login |
+| stored provider credentials stopped working | `LCP_SECRET_KEY` changed or `data/.lcp_secret_key` lost | re-enter the keys; there is no recovery |
+| `api_base not allowed: … non-public address` | SSRF guard refuses private ranges | set `LCP_SSRF_ALLOWLIST` to the one CIDR needed |
+| `LCP-5029` + `Retry-After` | profile stream-admission cap reached | raise `LCP_MAX_STREAMS_PER_PROFILE`, or the provider's `max_streams` |
+| a page renders empty | empty estate, not a bug | check the mount table in §4 |
+| write to `/app/work-tree` fails | mounted read-only by design | there is no writable work path; the cron spool was removed |
+
+---
+
+## 7. Operating it
+
+- **Config is data, not files.** UI edits persist in the `settings` table and survive restarts.
+  There is no `gateway.yaml` and no hot reload; settings are read per request, so a UI edit takes
+  effect immediately, but a value pinned into `environment:` at container creation does not.
+- **Backup** is a copy of the data directory. `sqlite3 costs.db ".backup /tmp/x.db"` is the safe
+  online form; `cp` of a live SQLite file can capture a torn write.
+- **Do not run `docker compose down -v`** on a deployment you want to keep — `-v` deletes the
+  volumes, which is the entire database.
+- **Upgrading:** `git pull && docker compose -f … up -d --build`. Migrations run on start. Read
+  `CHANGELOG.md` first; a migration that is not backwards-compatible will need the database backed
+  up before the pull.
+- **Rebuilding does not require `down`.** `up -d --build` recreates in place; on a deployment that
+  is also serving your own inference, `down` is the difference between a few seconds and an outage.
+
+---
+
+## 8. Licence
+
+AGPL-3.0 (`LICENSE`). You may run it, modify it and offer it as a service; if you offer a
+*modified* version as a network service you must offer its users the corresponding source.
