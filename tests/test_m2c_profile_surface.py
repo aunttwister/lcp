@@ -529,7 +529,11 @@ def test_every_hermes_profile_is_visible_somewhere_on_the_grid(cfg, engine, agen
     """
     from src.ui import pages
     html = pages.render_profiles_page(cfg, engine, {})
-    cards = re.findall(r'<span class="pc-name">([^<]+)</span>', html)
+    # The card name is wrapped around its status dot: <span class="pc-name"><span
+    # class="profile-card-dot" ...></span>NAME</span> — skip the nested span, then take
+    # the bare text. (M2d added the dot; the invariant being asserted is unchanged.)
+    cards = re.findall(
+        r'<span class="pc-name">.*?</span>([^<]+)</span>', html, re.S)
     uncovered = re.findall(r'<span class="pu-name mono">([^<]+)</span>', html)
 
     # cards are the LCP profiles, in config order — no agent-only names among them

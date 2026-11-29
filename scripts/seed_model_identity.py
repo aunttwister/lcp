@@ -281,6 +281,20 @@ def now() -> str:
 
 
 # ------------------------------------------------------------------------ plumbing
+# Confidence derived from the old free-text alias source — mirrors migration 034's
+# _CONFIDENCE (the mapping the migration itself used when folding mi_aliases away),
+# plus traffic (a seeder-era source 034 rated 'high' for deployments).
+_ALIAS_CONFIDENCE = {
+    "operator": "verified",
+    "registry": "high",
+    "provider_doc": "high",
+    "benchmark_import": "high",
+    "traffic": "high",
+    "observed_catalog": "observed",
+    "provider_catalog_inferred": "low",
+}
+
+
 class Seeder:
     def __init__(self, con: sqlite3.Connection, apply: bool, verbose: bool):
         self.con = con
@@ -339,22 +353,75 @@ class Seeder:
         self.log("created", f"endpoint {e['slug']}")
         return eid
 
-    def ensure_endpoint_alias(self, alias: str, slug: str, ep_ids: dict) -> None:
+    def ensure_endpoint_source(self, slug: str, ep_ids: dict) -> None:
+        """The provider source for an endpoint: one mi_sources row per mi_endpoints row.
+
+        Post-035 shape (034's own mapping): every spelling is attributed to a source,
+        and an endpoint's own model ids belong to the source named after the endpoint
+        (kind 'provider_endpoint'). 034 created these only for endpoints that existed
+        when the migration ran; endpoints seeded later need theirs created here.
+        """
         eid = ep_ids.get(slug)
         if eid is None:
             return
         row = self.con.execute(
-            "SELECT id FROM mi_endpoint_aliases WHERE alias = ?", (alias,)).fetchone()
+            "SELECT source_id, endpoint_id, convention FROM mi_sources WHERE slug=?",
+            (slug,)).fetchone()
         if row:
-            self.existing += 1
-            self.log("existing", f"endpoint alias {alias} -> {slug}")
+            if row["endpoint_id"] != eid:
+                if self.apply:
+                    self.con.execute(
+                        "UPDATE mi_sources SET endpoint_id=? WHERE source_id=?",
+                        (eid, row["source_id"]))
+                self.updated += 1
+                self.log("updated", f"endpoint source {slug} -> endpoint {eid}")
+            else:
+                self.existing += 1
+                self.log("existing", f"endpoint source {slug}")
+            return
+        if not self.apply:
+            self.created += 1
+            self.log("create", f"endpoint source {slug}")
+            return
+        self._ins(
+            "INSERT INTO mi_sources (slug, kind, endpoint_id, convention, created_at)"
+            " VALUES (?, 'provider_endpoint', ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            (slug, eid, f"Endpoint {slug} model ids"))
+        self.created += 1
+        self.log("created", f"endpoint source {slug}")
+
+    def ensure_endpoint_alias(self, alias: str, slug: str, ep_ids: dict) -> None:
+        """A second name for an endpoint: post-035 this is a mi_sources row.
+
+        Was mi_endpoint_aliases (dropped by 035); 034 migrated each legacy endpoint
+        alias to mi_sources (slug=alias, kind='provider_endpoint', endpoint_id set,
+        convention naming it a legacy spelling) — this writes exactly that shape.
+        """
+        eid = ep_ids.get(slug)
+        if eid is None:
+            return
+        row = self.con.execute(
+            "SELECT source_id, endpoint_id FROM mi_sources WHERE slug=?", (alias,)).fetchone()
+        if row:
+            if row["endpoint_id"] != eid:
+                if self.apply:
+                    self.con.execute(
+                        "UPDATE mi_sources SET endpoint_id=? WHERE source_id=?",
+                        (eid, row["source_id"]))
+                self.updated += 1
+                self.log("updated", f"endpoint alias {alias} -> {slug}")
+            else:
+                self.existing += 1
+                self.log("existing", f"endpoint alias {alias} -> {slug}")
             return
         if not self.apply:
             self.created += 1
             self.log("create", f"endpoint alias {alias} -> {slug}")
             return
-        self._ins("INSERT INTO mi_endpoint_aliases (endpoint_id, alias, source) VALUES (?,?,?)",
-                  (eid, alias, "legacy_registry"))
+        self._ins(
+            "INSERT INTO mi_sources (slug, kind, endpoint_id, convention, created_at)"
+            " VALUES (?, 'provider_endpoint', ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            (alias, eid, "Legacy provider spelling for the same endpoint"))
         self.created += 1
         self.log("created", f"endpoint alias {alias} -> {slug}")
 
@@ -497,6 +564,15 @@ class Seeder:
         self.log("created", f"release-map {ep}/{served} {label} from {start}")
 
     def ensure_alias(self, a: tuple, ep_ids: dict, model_ids: dict, dep_ids: dict) -> None:
+        """One spelling of one model: post-035 this is a mi_model_names row.
+
+        Was mi_aliases (dropped by 035); 034 migrated each legacy alias to
+        mi_model_names — model_id resolved (deployment-bound aliases resolve through
+        their deployment), attributed to the endpoint's provider source when
+        endpoint-bound and to 'operator' otherwise, confidence derived from the old
+        free-text source, valid_from/valid_to carried, evidence naming the legacy row.
+        This writes exactly that shape.
+        """
         ep, alias, model, dep_ref, source, start, end = a
         eid = None if ep is None else ep_ids.get(ep)
         mid = None if model is None else model_ids.get(model)
@@ -507,32 +583,69 @@ class Seeder:
         if mid is None and did is None:
             self.errors.append(f"alias {alias}: no model or deployment target")
             return
+        if mid is None:
+            # A deployment-bound alias names the spelling that deployment serves;
+            # mi_model_names has no deployment_id column, so resolve through it
+            # (the same resolution 034 performed during the migration).
+            mrow = self.con.execute(
+                "SELECT model_id FROM mi_deployments WHERE deployment_id=?",
+                (did,)).fetchone()
+            mid = mrow["model_id"] if mrow else None
+        if mid is None:
+            self.errors.append(f"alias {alias}: deployment has no canonical model")
+            return
+        source_slug = ep if ep else "operator"
+        srow = self.con.execute(
+            "SELECT source_id FROM mi_sources WHERE slug=?", (source_slug,)).fetchone()
+        if srow is None:
+            self.errors.append(f"alias {alias}: no mi_sources row for {source_slug!r}")
+            return
+        sid = int(srow["source_id"])
+        conf = _ALIAS_CONFIDENCE.get((source or "").strip(), "observed")
+        # mi_model_names enforces UNIQUE(source_id, name): one row per spelling per
+        # source, so the historical and the current window of one retired name cannot
+        # both exist. The open-ended row is the truth that must survive (a closed
+        # window's history is carried by the deployment's release timeline, which the
+        # resolver consults on layer 0); an open-ended tuple therefore supersedes a
+        # closed one, and a closed tuple arriving after an open one is a no-op.
         row = self.con.execute(
-            "SELECT id, model_id, deployment_id, valid_to FROM mi_aliases"
-            " WHERE endpoint_id IS ? AND alias=? AND valid_from=?",
-            (eid, alias, start)).fetchone()
+            "SELECT id, model_id, valid_from, valid_to FROM mi_model_names"
+            " WHERE source_id=? AND name=?",
+            (sid, alias)).fetchone()
         if row:
-            want = (mid, did, end)
-            have = (row["model_id"], row["deployment_id"], row["valid_to"])
-            if have != want:
-                if self.apply:
-                    self.con.execute(
-                        "UPDATE mi_aliases SET model_id=?, deployment_id=?, valid_to=?"
-                        " WHERE id=?", want + (row["id"],))
-                self.updated += 1
-                self.log("updated", f"alias {alias} ({ep or 'any'}) from {start}")
-            else:
+            want = (int(mid), start, end)
+            have = (int(row["model_id"]), row["valid_from"], row["valid_to"])
+            if have == want:
                 self.existing += 1
                 self.log("existing", f"alias {alias} ({ep or 'any'}) from {start}")
+                return
+            supersedes = row["valid_to"] is not None and end is None
+            if supersedes:
+                if self.apply:
+                    self.con.execute(
+                        "UPDATE mi_model_names SET model_id=?, valid_from=?, valid_to=?"
+                        " WHERE id=?", want + (row["id"],))
+                self.updated += 1
+                self.log("updated", f"alias {alias} ({ep or 'any'}): open window"
+                                    f" supersedes {row['valid_from']}..{row['valid_to']}")
+            else:
+                self.existing += 1
+                self.log("existing", f"alias {alias} ({ep or 'any'}): keeping"
+                                     f" {row['valid_from']}..{row['valid_to']}"
+                                     f" over {start}..{end} (UNIQUE per source)")
             return
         if not self.apply:
             self.created += 1
             self.log("create", f"alias {alias} ({ep or 'any'}) from {start}")
             return
         self._ins(
-            "INSERT INTO mi_aliases (endpoint_id, alias, model_id, deployment_id, source,"
-            " valid_from, valid_to) VALUES (?,?,?,?,?,?,?)",
-            (eid, alias, mid, did, source, start, end))
+            "INSERT INTO mi_model_names (model_id, source_id, name, is_primary, confidence,"
+            " evidence, valid_from, valid_to, first_seen, last_seen, verified_at)"
+            " VALUES (?,?,?,?,?,?,?,?,"
+            " strftime('%Y-%m-%dT%H:%M:%fZ','now'),"
+            " strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?)",
+            (int(mid), sid, alias, 0, conf, f"legacy alias ({source})", start, end,
+             datetime.now(timezone.utc).isoformat() if conf == "verified" else None))
         self.created += 1
         self.log("created", f"alias {alias} ({ep or 'any'}) from {start}")
 
@@ -664,8 +777,8 @@ def verify_endpoints(con: sqlite3.Connection, apply: bool) -> None:
         # those are the spelling variants that need registering or an explicit alias.
         known = {_norm(r["slug"])
                  for r in con.execute("SELECT slug FROM mi_models")}
-        known |= {_norm(r["alias"])
-                  for r in con.execute("SELECT alias FROM mi_aliases")}
+        known |= {_norm(r["name"])
+                  for r in con.execute("SELECT name FROM mi_model_names")}
         candidates, available, others = [], [], []
         for i in found:
             if con.execute("SELECT 1 FROM mi_deployments WHERE endpoint_id=? AND served_id=?",
@@ -720,6 +833,8 @@ def main() -> int:
     s = Seeder(con, args.apply, verbose=not args.quiet)
 
     ep_ids = {e["slug"]: s.ensure_endpoint(e) for e in ENDPOINTS}
+    for slug in ep_ids:
+        s.ensure_endpoint_source(slug, ep_ids)
     for alias, slug in ENDPOINT_ALIASES:
         s.ensure_endpoint_alias(alias, slug, ep_ids)
     model_ids = {m[0]: s.ensure_model(m) for m in MODELS}

@@ -70,6 +70,8 @@ def db(tmp_path) -> str:
     con.row_factory = sqlite3.Row
     s = seeder.Seeder(con, apply=True, verbose=False)
     ep_ids = {e["slug"]: s.ensure_endpoint(e) for e in seeder.ENDPOINTS}
+    for slug in ep_ids:
+        s.ensure_endpoint_source(slug, ep_ids)
     for alias, slug in seeder.ENDPOINT_ALIASES:
         s.ensure_endpoint_alias(alias, slug, ep_ids)
     model_ids = {m[0]: s.ensure_model(m) for m in seeder.MODELS}
@@ -99,8 +101,8 @@ def test_migration_creates_registry_and_adds_columns(db):
     con = conn(db)
     tables = {r["name"] for r in con.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
-    for t in ("mi_endpoints", "mi_endpoint_aliases", "mi_models", "mi_releases",
-              "mi_deployments", "mi_deployment_releases", "mi_aliases",
+    for t in ("mi_endpoints", "mi_sources", "mi_model_names", "mi_models", "mi_releases",
+              "mi_deployments", "mi_deployment_releases",
               "mi_registry_versions"):
         assert t in tables, f"{t} missing"
 
@@ -366,13 +368,15 @@ def test_seed_is_idempotent(tmp_path):
     cfg.set_main_option("script_location", str(REPO / "alembic"))
     cfg.set_main_option("sqlalchemy.url", f"sqlite:///{path}")
     command.stamp(cfg, "025")
-    command.upgrade(cfg, "026")
+    command.upgrade(cfg, "head")   # the seeder writes the post-035 schema (mi_sources)
 
     def run():
         con = sqlite3.connect(path)
         con.row_factory = sqlite3.Row
         s = seeder.Seeder(con, apply=True, verbose=False)
         ep = {e["slug"]: s.ensure_endpoint(e) for e in seeder.ENDPOINTS}
+        for slug in ep:
+            s.ensure_endpoint_source(slug, ep)
         for alias, slug in seeder.ENDPOINT_ALIASES:
             s.ensure_endpoint_alias(alias, slug, ep)
         md = {m[0]: s.ensure_model(m) for m in seeder.MODELS}
@@ -394,9 +398,14 @@ def test_seed_is_idempotent(tmp_path):
 
     con = conn(db_path := path)
     counts = {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-              for t in ("mi_endpoints", "mi_models", "mi_deployments", "mi_aliases",
+              for t in ("mi_endpoints", "mi_models", "mi_deployments", "mi_model_names",
                         "mi_releases", "mi_deployment_releases")}
-    assert counts["mi_aliases"] == len(seeder.ALIASES)
+    # mi_model_names enforces UNIQUE(source_id, name): a retired name is one row, so the
+    # expectation is the number of distinct (source, spelling) pairs, not len(ALIASES).
+    distinct_aliases = {(a[0] or "operator", a[1]) for a in seeder.ALIASES}
+    alias_rows = con.execute(
+        "SELECT COUNT(*) FROM mi_model_names WHERE is_primary = 0").fetchone()[0]
+    assert alias_rows == len(distinct_aliases)
     assert counts["mi_deployments"] == len(seeder.DEPLOYMENTS)
     assert counts["mi_models"] == len(seeder.MODELS)
     con.close()
@@ -406,8 +415,11 @@ def test_no_alias_ambiguity_on_one_endpoint(db):
     """Invariant: no two in-force aliases on one endpoint map to different models."""
     con = conn(db)
     rows = con.execute(
-        "SELECT endpoint_id, alias, COUNT(DISTINCT COALESCE(model_id, deployment_id)) n"
-        " FROM mi_aliases WHERE valid_to IS NULL GROUP BY endpoint_id, alias HAVING n > 1"
+        "SELECT s.slug AS source, n.name, COUNT(DISTINCT n.model_id) n"
+        " FROM mi_model_names n JOIN mi_sources s ON s.source_id = n.source_id"
+        " WHERE n.is_primary = 0 AND n.valid_to IS NULL"
+        "   AND s.kind IN ('provider_endpoint', 'operator')"
+        " GROUP BY s.source_id, n.name HAVING n > 1"
     ).fetchall()
     assert not rows, f"ambiguous aliases: {[dict(r) for r in rows]}"
     con.close()
@@ -634,10 +646,13 @@ def test_active_deployment_is_in_force_at_the_present_moment(db):
         " 'probe-served-id', 'none', 'active', 'test', '2026-01-01T00:00:00+00:00',"
         " '2026-06-01T00:00:00+00:00')", (model_id, endpoint))
     # A global (endpoint-less) alias for the same string, which cannot know the deployment.
+    # Post-035 that is a mi_model_names row attributed to the operator.
     con.execute(
-        "INSERT INTO mi_aliases (id, endpoint_id, alias, model_id, deployment_id, source,"
-        " valid_from) VALUES (9001, NULL, 'probe-served-id', ?, NULL, 'registry',"
-        " '2026-01-01')", (model_id,))
+        "INSERT INTO mi_model_names (model_id, source_id, name, is_primary, confidence,"
+        " evidence, valid_from)"
+        " VALUES (?, (SELECT source_id FROM mi_sources WHERE slug = 'operator'),"
+        " 'probe-served-id', 0, 'high', 'legacy alias (registry)', '2026-01-01')",
+        (model_id,))
     con.commit()
 
     # `at` is months after last_seen; the deployment is still active, so it is in force.

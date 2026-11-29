@@ -263,10 +263,14 @@ def visible_text(html: str) -> str:
     """What a person reads on the page: no scripts, no styles, no comments, no tags.
 
     Asserting on raw HTML makes the test fail on a *comment* whose prose happens to
-    contain the word — which says nothing about the page the operator sees.
+    contain the word — which says nothing about the page the operator sees. The
+    ``<noscript>`` banner is excluded for the same reason: it is a fixed app-wide
+    message ("pages will render static and incomplete"), not a per-profile verdict,
+    and it was making every screen look deficient.
     """
     html = re.sub(r"<script\b.*?</script>", " ", html, flags=re.S | re.I)
     html = re.sub(r"<style\b.*?</style>", " ", html, flags=re.S | re.I)
+    html = re.sub(r"<noscript\b.*?</noscript>", " ", html, flags=re.S | re.I)
     html = re.sub(r"<!--.*?-->", " ", html, flags=re.S)
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
 

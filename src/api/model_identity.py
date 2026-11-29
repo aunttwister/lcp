@@ -465,9 +465,25 @@ def resolve(
                     " WHERE endpoint_id = ? AND served_id = ? LIMIT 1",
                     (row["endpoint_id"], raw),
                 ).fetchone()
-                if dep:
+                if dep and _in_force(con, int(dep["deployment_id"]), at):
                     return _from_deployment(con, int(dep["deployment_id"]), at,
                                             matched_by=MATCH_ALIAS, **ctx)
+                # The deployment this provider name originally pointed at is not serving
+                # at `at` (retired; its served id re-pointed). The name now means the
+                # model the alias row names, and that model has its own deployment on
+                # this endpoint — resolving to it is what carries the RELEASE for the
+                # moment (`_from_model` has no release, so stopping there loses it).
+                # Measured 2026-11-28: without this, the retired name resolved with
+                # release=None and test_retired_name_is_two_models_by_time failed.
+                if row["model_id"] is not None:
+                    for alt in con.execute(
+                            "SELECT deployment_id FROM mi_deployments"
+                            " WHERE endpoint_id = ? AND model_id = ?"
+                            " ORDER BY deployment_id",
+                            (row["endpoint_id"], int(row["model_id"]))).fetchall():
+                        if _in_force(con, int(alt["deployment_id"]), at):
+                            return _from_deployment(con, int(alt["deployment_id"]), at,
+                                                    matched_by=MATCH_ALIAS, **ctx)
             if row["model_id"] is not None:
                 return _from_model(con, int(row["model_id"]), at,
                                    matched_by=MATCH_ALIAS, **ctx)

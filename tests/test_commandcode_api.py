@@ -1,6 +1,7 @@
 """Tests for the Command Code billing API client (commandcode_api.py)."""
 
 import json
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -379,6 +380,11 @@ _ALPHA_CREDITS = {
     "sandboxAccess": True,
 }
 
+_ALPHA_PERIOD_START = (datetime.now(timezone.utc) - timedelta(days=10)).strftime(
+    "%Y-%m-%dT%H:%M:%S.000Z")
+_ALPHA_PERIOD_END = (datetime.now(timezone.utc) + timedelta(days=20)).strftime(
+    "%Y-%m-%dT%H:%M:%S.000Z")
+
 _ALPHA_SUBSCRIPTIONS = {
     "success": True,
     "data": {
@@ -387,8 +393,13 @@ _ALPHA_SUBSCRIPTIONS = {
         "planId": "individual-goat",
         "quantity": 1,
         "cancelAtPeriodEnd": True,
-        "currentPeriodStart": "2026-10-08T17:57:15.000Z",
-        "currentPeriodEnd": "2026-11-08T17:57:15.000Z",
+        # Relative to now, not a calendar date: the alpha snapshot's monthly_reset_sec is
+        # a countdown, and a fixed date turns this assertion into a time bomb — it passed
+        # while 2026-11-08 was in the future and failed the day after. The test measures
+        # the arithmetic (a future period end yields a positive countdown), so the
+        # fixture must always sit in the future.
+        "currentPeriodStart": _ALPHA_PERIOD_START,
+        "currentPeriodEnd": _ALPHA_PERIOD_END,
     },
 }
 
@@ -470,7 +481,7 @@ class TestAlphaKeySurface:
         # Subscription
         assert snap.plan_id == "individual-goat"
         assert snap.plan_status == "active"
-        assert snap.billing_period_end == "2026-11-08T17:57:15.000Z"
+        assert snap.billing_period_end == _ALPHA_PERIOD_END
         assert snap.monthly_reset_sec > 0
         # Usage totals
         assert snap.usage_summary["total_runs"] == 16836

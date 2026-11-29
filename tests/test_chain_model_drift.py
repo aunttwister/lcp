@@ -142,9 +142,11 @@ def test_an_active_deployment_is_not_drift_even_behind_a_global_alias(db):
         " ORDER BY e.endpoint_id, m.model_id LIMIT 1").fetchone()
     _add_deployment(con, 9102, endpoint, model_id, "inner/served-id", "active")
     con.execute(
-        "INSERT INTO mi_aliases (id, endpoint_id, alias, model_id, deployment_id,"
-        " source, valid_from) VALUES (9102, NULL, 'inner/served-id', ?, NULL, 'registry',"
-        " '2026-01-01')", (model_id,))
+        "INSERT INTO mi_model_names (model_id, source_id, name, is_primary, confidence,"
+        " evidence, valid_from)"
+        " VALUES (?, (SELECT source_id FROM mi_sources WHERE slug = 'operator'),"
+        " 'inner/served-id', 0, 'high', 'legacy alias (registry)', '2026-01-01')",
+        (model_id,))
     con.commit()
 
     step = {"profile": "p", "index": 0, "provider": endpoint, "model": "inner/served-id",

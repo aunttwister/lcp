@@ -232,10 +232,21 @@ def _backfill() -> None:
              "va": ts if conf == "verified" else None},
         )
 
-    # ---- names: the legacy registry's provider_mappings JSON, plus its release fields
-    rows = con.execute(sa.text(
-        "SELECT logical_name, benchmark_key, provider_mappings_json, active_release,"
-        "       benchmark_release, quantization FROM model_registry")).fetchall()
+    # ---- names: the legacy registry's provider_mappings_json, plus its release fields
+    # Guard on existence, the same way 025/026 and 041 do: this migration runs at container
+    # startup BEFORE Base.metadata.create_all, and a database stamped at an earlier revision
+    # without the tables those revisions create (tests build exactly that shape) has no
+    # ``model_registry`` to migrate. An absent table is an empty legacy registry, not an
+    # error — create_all then builds mi_models directly from the model, which is the same end
+    # state the loop below produces. Measured 2026-11-28: without this, CI's alembic-only
+    # fixture fails 41 tests with ``no such table: model_registry`` inside this revision.
+    have_legacy = sa.inspect(con).has_table("model_registry")
+    rows = (
+        con.execute(sa.text(
+            "SELECT logical_name, benchmark_key, provider_mappings_json, active_release,"
+            "       benchmark_release, quantization FROM model_registry")).fetchall()
+        if have_legacy else []
+    )
     for logical, bkey, pm_json, active, bench_rel, quant in rows:
         mid = con.execute(
             sa.text("SELECT model_id FROM mi_models WHERE slug = :s"), {"s": logical}

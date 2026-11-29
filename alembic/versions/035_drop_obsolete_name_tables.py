@@ -42,40 +42,58 @@ _BACK_TO_SOURCE = {
 
 
 def _unaccounted(con) -> list[str]:
-    """Spellings present only in an old table — the guard against a lossy drop."""
+    """Spellings present only in an old table — the guard against a lossy drop.
+
+    Every read is existence-guarded: this migration runs at container startup BEFORE
+    ``Base.metadata.create_all``, and a database stamped at an earlier revision without
+    the tables those revisions create (the CI fixture builds exactly that shape) has
+    none of the old tables. An absent table holds nothing, so it contributes no
+    unaccounted spellings — and nothing to drop. Measured 2026-11-28: without the
+    guards, the alembic-only fixture fails with ``no such table`` inside this revision.
+    """
     missing: list[str] = []
 
-    names = {(r[0] or "").strip().lower() for r in con.execute(sa.text(
-        "SELECT name FROM mi_model_names")).fetchall()}
-    names |= {(r[0] or "").strip().lower() for r in con.execute(sa.text(
-        "SELECT slug FROM mi_models")).fetchall()}
-    names |= {(r[0] or "").strip().lower() for r in con.execute(sa.text(
-        "SELECT served_id FROM mi_deployments")).fetchall()}
+    def _exists(table: str) -> bool:
+        return sa.inspect(con).has_table(table)
 
-    for (alias,) in con.execute(sa.text("SELECT alias FROM mi_aliases")).fetchall():
-        if (alias or "").strip().lower() not in names:
-            missing.append(f"mi_aliases.alias={alias!r}")
-    for (alias,) in con.execute(sa.text(
-            "SELECT alias FROM mi_endpoint_aliases")).fetchall():
-        found = con.execute(
-            sa.text("SELECT 1 FROM mi_sources WHERE slug = :s"), {"s": alias}).fetchone()
-        if not found:
-            missing.append(f"mi_endpoint_aliases.alias={alias!r}")
-    for logical, pm_json in con.execute(sa.text(
-            "SELECT logical_name, provider_mappings_json FROM model_registry")).fetchall():
-        found = con.execute(sa.text(
-            "SELECT 1 FROM mi_models WHERE slug = :s"), {"s": logical}).fetchone()
-        if not found:
-            missing.append(f"model_registry.logical_name={logical!r}")
-        try:
-            mappings = json.loads(pm_json or "{}")
-        except (TypeError, ValueError):
-            mappings = {}
-        for provider, name in (mappings or {}).items():
-            if not name:
-                continue
-            if (str(name)).strip().lower() not in names:
-                missing.append(f"model_registry[{logical!r}][{provider!r}]={name!r}")
+    names: set[str] = set()
+    if _exists("mi_model_names"):
+        names |= {(r[0] or "").strip().lower() for r in con.execute(sa.text(
+            "SELECT name FROM mi_model_names")).fetchall()}
+    if _exists("mi_models"):
+        names |= {(r[0] or "").strip().lower() for r in con.execute(sa.text(
+            "SELECT slug FROM mi_models")).fetchall()}
+    if _exists("mi_deployments"):
+        names |= {(r[0] or "").strip().lower() for r in con.execute(sa.text(
+            "SELECT served_id FROM mi_deployments")).fetchall()}
+
+    if _exists("mi_aliases"):
+        for (alias,) in con.execute(sa.text("SELECT alias FROM mi_aliases")).fetchall():
+            if (alias or "").strip().lower() not in names:
+                missing.append(f"mi_aliases.alias={alias!r}")
+    if _exists("mi_endpoint_aliases"):
+        for (alias,) in con.execute(sa.text(
+                "SELECT alias FROM mi_endpoint_aliases")).fetchall():
+            found = con.execute(
+                sa.text("SELECT 1 FROM mi_sources WHERE slug = :s"), {"s": alias}).fetchone()
+            if not found:
+                missing.append(f"mi_endpoint_aliases.alias={alias!r}")
+    if _exists("model_registry"):
+        for logical, pm_json in con.execute(sa.text(
+                "SELECT logical_name, provider_mappings_json FROM model_registry")).fetchall():
+            found = con.execute(sa.text(
+                "SELECT 1 FROM mi_models WHERE slug = :s"), {"s": logical}).fetchone()
+            if not found:
+                missing.append(f"model_registry.logical_name={logical!r}")
+            try:
+                mappings = json.loads(pm_json or "{}")
+            except (TypeError, ValueError):
+                mappings = {}
+            for provider, name in (mappings or {}).items():
+                if not name:
+                    continue
+                if (str(name)).strip().lower() not in names:
+                    missing.append(f"model_registry[{logical!r}][{provider!r}]={name!r}")
     return missing
 
 
@@ -87,9 +105,14 @@ def upgrade() -> None:
             "refusing to drop: these spellings exist only in the old tables and would be "
             "lost — " + "; ".join(sorted(missing)[:10]))
 
-    op.drop_table("mi_endpoint_aliases")
-    op.drop_table("mi_aliases")
-    op.drop_table("model_registry")
+    # Drop only what exists: on a database stamped before these tables were created
+    # (the CI fixture shape) there is nothing to drop, and drop_table would raise.
+    if sa.inspect(con).has_table("mi_endpoint_aliases"):
+        op.drop_table("mi_endpoint_aliases")
+    if sa.inspect(con).has_table("mi_aliases"):
+        op.drop_table("mi_aliases")
+    if sa.inspect(con).has_table("model_registry"):
+        op.drop_table("model_registry")
 
 
 def downgrade() -> None:
