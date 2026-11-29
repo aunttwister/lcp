@@ -4,8 +4,8 @@ Every command marked `[VERIFIED]` was executed against a clean copy of this repo
 output checked. Anything unmarked is expected but unmeasured — treat it as a hypothesis and verify
 before relying on it.
 
-If you are an AI agent rather than a person, read `AGENTS.md` as well: it carries the rules for
-changing this code (test suite, commit format, UI verification) that this file leaves out.
+If you are an AI agent rather than a person, read `AGENTS.md` (rules for modifying code) and
+`docs/AGENT_SETUP_GUIDE.md` (step-by-step playbook for provisioning `simple-lcp` for your owner).
 
 ---
 
@@ -91,6 +91,29 @@ credentials, spend, every stored key) to anyone who can reach the port.
 the volume. The container runs. But that key both encrypts the stored provider credentials and
 derives the admin session-cookie signing key, so losing it means every stored credential must be
 re-entered and every session is invalidated.
+
+### Native Python / `systemd --user` (zero Docker)
+
+`[VERIFIED]` `src/main.py` initializes all 14 SQLite tables natively on boot (~37 ms startup) so
+you can run `simple-lcp` directly on a Linux workstation, mini-PC, or Omarchy desktop without
+Docker:
+
+```bash
+python3 -m venv ~/.local/share/simple-lcp/venv
+~/.local/share/simple-lcp/venv/bin/pip install .
+mkdir -p ~/.local/share/simple-lcp/data ~/.config/simple-lcp
+
+# Write secrets to ~/.config/simple-lcp/env (chmod 600):
+#   COST_DB=/home/<user>/.local/share/simple-lcp/data/costs.db
+#   LISTEN_PORT=8734
+#   LCP_ADMIN_TOKEN=<64-hex>
+#   LCP_SECRET_KEY=<urlsafe-32>
+set -a; source ~/.config/simple-lcp/env; set +a
+~/.local/share/simple-lcp/venv/bin/python -m src.main
+```
+
+See `docs/AGENT_SETUP_GUIDE.md` §2 for a ready-to-use `systemd --user` service unit and §4 for
+Quickshell / Waybar polling via `GET /api/status/bar`.
 
 ### Log in
 

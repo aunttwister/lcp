@@ -6,7 +6,8 @@ wants `README.md`; someone deploying or operating LCP wants `DEPLOY.md`.
 
 **Deployment, setup and operations are in `DEPLOY.md`** — command sequences, the two compose
 shapes, the mount table, and every failure mode with its fix. Read it before touching a
-deployment. This file does not repeat it.
+deployment. **Setting up LCP for an owner?** Follow `docs/AGENT_SETUP_GUIDE.md`. Architecture and
+Smart Routing details live in `docs/ARCHITECTURE.md` and `docs/SMART_ROUTING.md`.
 
 What is here: how to change the code without breaking it, and the facts about this system that are
 expensive to rediscover.

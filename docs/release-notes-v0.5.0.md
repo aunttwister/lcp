@@ -47,4 +47,4 @@ Open `http://localhost:8734`.
 - **1473 tests passing**, ~94% coverage, zero external services.
 - AGPL-3.0, everything included — no enterprise tier.
 
-[Readme](https://github.com/aunttwister/lcp) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/aunttwister/lcp/issues)
+[Readme](https://github.com/aunttwister/lcp) · [Changelog](../CHANGELOG.md) · [Issues](https://github.com/aunttwister/lcp/issues)

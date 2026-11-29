@@ -7,8 +7,7 @@ what it publishes (`provides`), and returns its own cleanup. The runtime
 topologically orders the components, starts them, and tears them down in
 reverse.
 
-This document describes the contract and how the gateway is wired. The design
-rationale lives in [`features/component-runtime.md`](../features/component-runtime.md).
+This document describes the contract and how the gateway is wired. For the broader system overview, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ---
 

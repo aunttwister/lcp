@@ -22,9 +22,8 @@ dependency, no Postgres, no Redis.
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
 - [Tests](#tests)
-- [Status](#status)
+- [Documentation](#documentation)
 - [License](#license)
-- [Deploying and operating](#deploying-and-operating)
 
 ---
 
@@ -123,6 +122,21 @@ docker compose -f docker-compose.quickstart.yml up -d
 `/health` returning `{"status": "ok", ...}` means the gateway is up. The two required values are
 not optional: without `LCP_ADMIN_TOKEN` the process refuses to start rather than serve the
 dashboard to anyone who can reach the port.
+
+**Native Python (zero Docker)** — runs directly on Linux/macOS with SQLite and creates all 14 tables automatically on first boot (~37 ms startup):
+
+```bash
+git clone https://github.com/aunttwister/simple-lcp.git
+cd simple-lcp
+python3 -m venv .venv && .venv/bin/pip install .
+
+LCP_ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
+LCP_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
+COST_DB="./data/costs.db" \
+.venv/bin/python -m src.main
+```
+
+> **Using an AI coding agent to set this up?** Point your agent at **[docs/AGENT_SETUP_GUIDE.md](docs/AGENT_SETUP_GUIDE.md)** — it contains a deterministic, security-checked installation, provisioning, client-wiring, and verification playbook.
 
 **Estate** — when there is an existing on-disk agent estate (a task tree, harness profiles, a
 cron spool) the dashboard should read. `docker-compose.yml` bind-mounts those by absolute host
@@ -330,41 +344,31 @@ Tests: `tests/test_client_disconnect_watch.py`.
 ## Tests
 
 ```bash
-python3 -m pytest                 # unit suite (the integration marker is excluded by default)
+python3 -m pytest                 # unit suite (integration marker excluded by default)
 python3 -m pytest -m integration  # tests that require a running server
+python3 scripts/config-parity.py --seed
+python3 -m alembic heads          # must print a single head (042)
 ```
 
-2,857 tests collect on a clean clone. CI runs the suite on Python 3.11 and 3.12 — see
-`.github/workflows/ci.yml`, which also runs `scripts/config-parity.py --seed` so a config that
-would break a deployment cannot pass green.
+2,918 passing tests (38 skipped when optional `lancedb` is absent, 15 integration deselected). CI runs the suite on Python 3.11 and 3.12 — see `.github/workflows/ci.yml`, which also validates seeded config with `scripts/config-parity.py --seed`.
 
-## Status
+## Documentation
 
-Early. The gateway path — auth, routing, tool policy, cost recording, streaming, failover, admin
-auth — is the part that has run in production continuously and is covered by the suite. The
-reporting surfaces around it are newer and still moving; a page that looks empty may be an empty
-estate rather than a bug, and the `Pages` table above is the current set, not a roadmap.
-
-`main` carries the LCP v0.5.0 tree plus the simplification work: the profile-first UI, per-profile
-intents with the routing margin gate, the removal of duplicated transcript blobs, and the removal
-of the in-app benchmark runner. Commit history is the record of what changed and why.
+| Document | Audience | Contents |
+|---|---|---|
+| **[DEPLOY.md](DEPLOY.md)** | Operators | Docker Quickstart, Native/systemd, Estate bind-mounts, OIDC SSO, SSRF allowlisting, pre-042 migration/backup/rollback, failure-mode table |
+| **[docs/AGENT_SETUP_GUIDE.md](docs/AGENT_SETUP_GUIDE.md)** | AI agents setting up for owners | Preflight discovery, safe secret generation, HTTP API provisioning, client wiring, verification checklist, hard security guardrails |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Engineers | Entity model, request lifecycle, wire translation, 14-table SQLite schema, `src/server/api/` module map, security boundaries |
+| **[docs/SMART_ROUTING.md](docs/SMART_ROUTING.md)** | Operators | Deep guide to `Static`, `Smart Provider`, and `Auto Tier`, global classifier setup, Turn-1 caching, and troubleshooting |
+| **[docs/API_REFERENCE.md](docs/API_REFERENCE.md)** | Integrators | Proxy endpoints (`/<profile>/v1/...`), admin APIs, Smart Routing APIs, and `GET /api/status/bar` for Quickshell/Waybar widgets |
+| **[docs/OUTLOOK_AND_ROADMAP.md](docs/OUTLOOK_AND_ROADMAP.md)** | Maintainers & users | Positioning, distribution tracks, Linux/Omarchy desktop integration vision, and roadmap |
+| **[docs/component-runtime.md](docs/component-runtime.md)** | Contributors | Declarative topological Component Runtime contract |
+| **[AGENTS.md](AGENTS.md)** | Coding agents | Rules for modifying this repository (tests, commits, UI verification, invariants) |
+| **[CONTRIBUTING.md](CONTRIBUTING.md)** | Contributors | Dev setup, test workflow, commit style, PR checklist |
+| **[SECURITY.md](SECURITY.md)** | Security researchers | Vulnerability reporting and security boundaries |
+| **[CHANGELOG.md](CHANGELOG.md)** | Everyone | Release history and migration notes |
 
 ## License
 
-AGPL-3.0 — see [LICENSE](LICENSE). simple-lcp is a derived work of
+AGPL-3.0 — see [LICENSE](LICENSE). `simple-lcp` is a derived work of
 [LCP](https://github.com/aunttwister/lcp) by the same author.
-
-## Deploying and operating
-
-**[DEPLOY.md](DEPLOY.md)** — the deployment and operations manual. Both compose shapes and which
-one to pick, the required values and why they are required, the provider/first-request sequence,
-the SSRF allow-list for local model servers, per-instance OIDC, the mount table, Terraform /
-Kubernetes constraints, and a failure-mode table keyed by the error text you will actually see.
-
-**[AGENTS.md](AGENTS.md)** — the rules for changing this code, written for AI coding agents: the
-test contract, commit format, and how a UI change is verified. Kept at that filename because that
-is the name agents auto-read.
-
-Other docs: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md),
-[docs/DESIGN.md](docs/DESIGN.md), [docs/routing-design.md](docs/routing-design.md),
-[docs/semantic-routing.md](docs/semantic-routing.md), [CHANGELOG.md](CHANGELOG.md).
