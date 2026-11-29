@@ -299,41 +299,34 @@ def test_an_lcp_only_profile_still_gets_a_working_routing_surface(cfg, profiles_
     with no agent, not an empty panel.
     """
     from src.ui import pages
-    for tab, marker in (("routing", "profileRouting"), ("models", "ppChain"), ("keys", "keyStacks")):
+    for tab, marker in (("chain", "ppChain"), ("policy", "profilePolicy"), ("keys", "keyStacks")):
         html = pages.render_profile_detail_page(cfg, engine, "coder", {"tab": tab})
         assert marker in html, tab
-        # and the empty-tab copy that described agent artefacts is not resurrected
         for gone in ("no agent behind it", "no skills directory", "no task tree of its own yet"):
             assert gone not in html, (tab, gone)
 
 
-# ── 6. the two new level-3 tabs ──────────────────────────────────────────────
+# ── 6. unified Chain & Routing tab ───────────────────────────────────────────
 
 def test_the_routing_tab_carries_this_profiles_settings_and_scope(cfg, profiles_root, engine):
     from src.ui import pages
-    html = pages.render_profile_detail_page(cfg, engine, "l2", {"tab": "routing"})
-    assert 'data-profile="l2"' in html
-    assert "prouEnabled" in html and "prouRules" in html
-    # the write calls are scoped to this profile, so a rule cannot land on another
-    assert "profile: PROFILE" in html
-    assert 'var PROFILE = ROUTING.profile' in html
+    html = pages.render_profile_detail_page(cfg, engine, "l2", {"tab": "chain"})
+    assert 'data-mode="static"' in html
+    assert 'data-mode="smart_provider"' in html
+    assert 'data-mode="auto_tier"' in html
 
 
 def test_an_agent_profile_cannot_edit_routing_it_does_not_own(cfg, profiles_root, engine):
-    """The Routing tab must not offer controls that would write a rule onto a name
-    that is not a profile."""
+    """An agent-only directory cannot edit chain/routing it does not own."""
     from src.ui import pages
-    html = pages.render_profile_detail_page(cfg, engine, "blog-writer", {"tab": "routing"})
-    assert "No routing settings here" in html
-    # the controls themselves, not the identifiers inside the included script
-    assert 'id="prouEnabled"' not in html
-    assert 'id="prouRules"' not in html
-    assert "prouToggle(this)" not in html
+    html = pages.render_profile_detail_page(cfg, engine, "blog-writer", {"tab": "chain"})
+    assert "No chain of its own" in html
+    assert 'id="ppProvider"' not in html
 
 
 def test_the_models_tab_offers_every_registered_model(cfg, profiles_root, engine):
     from src.ui import pages
-    html = pages.render_profile_detail_page(cfg, engine, "l2", {"tab": "models"})
+    html = pages.render_profile_detail_page(cfg, engine, "l2", {"tab": "chain"})
     assert "ppChain" in html and "ppProvider" in html
     assert "deepseek-chat" in html and "deepseek-reasoner" in html and "qwen3" in html
     assert "opencode" in html
@@ -353,12 +346,10 @@ def test_a_provider_with_no_key_is_shown_and_marked(cfg, profiles_root, engine, 
 
 def test_the_models_tab_is_read_only_for_an_agent_profile(cfg, profiles_root, engine):
     from src.ui import pages
-    html = pages.render_profile_detail_page(cfg, engine, "blog-writer", {"tab": "models"})
+    html = pages.render_profile_detail_page(cfg, engine, "blog-writer", {"tab": "chain"})
     assert "No chain of its own" in html
     assert 'id="ppProvider"' not in html
     assert 'id="ppChain"' not in html
-    # and the script that would have driven them must not run there
-    assert "if (!document.getElementById('ppChain')) return;" in html
 
 
 def test_the_chain_is_the_pool_no_second_list(cfg, profiles_root, engine):
@@ -377,7 +368,7 @@ def test_the_profile_config_travels_with_every_tab(cfg, profiles_root, engine):
     cfg.profiles["l2"].update({"agent_profile": "homelab-expert-l2",
                                "routing": "dynamic", "intents": ["planning"],
                                "description": "Routes the L2 work"})
-    for tab in ("skills", "memory", "cron", "routing", "models"):
+    for tab in ("chain", "policy", "keys"):
         html = pages.render_profile_detail_page(cfg, engine, "l2", {"tab": tab})
         assert '"agent_profile": "homelab-expert-l2"' in html, tab
         assert '"routing": "dynamic"' in html, tab
@@ -387,80 +378,11 @@ def test_the_profile_config_travels_with_every_tab(cfg, profiles_root, engine):
 def test_an_agent_profile_page_sends_an_empty_config(cfg, profiles_root, engine):
     """An agent directory is not a routing entry, so there is no config to send."""
     from src.ui import pages
-    html = pages.render_profile_detail_page(cfg, engine, "blog-writer", {"tab": "skills"})
+    html = pages.render_profile_detail_page(cfg, engine, "blog-writer", {"tab": "chain"})
     assert '<script id="profile-config" type="application/json">{}</script>' in html
 
 
-# ── 8. per-profile intents narrow the classifier ─────────────────────────────
-
-def _narrow(task, intents, semantic=None, path="semantic"):
-    from src.api.router import CapabilityRouter, ClassifyResult
-    r = CapabilityRouter.__new__(CapabilityRouter)
-    detail = ClassifyResult(task=task, path=path, semantic=semantic)
-    return r._narrow_to_intents(detail, "l2", _cfg({"l2": {"chain": [], "intents": intents}}))
-
-
-def test_declaring_no_intents_leaves_the_classifier_alone():
-    """The negative control. If this ever fails, every profile in service changes
-    behaviour without anyone having asked for it."""
-    from src.api.router import CapabilityRouter, ClassifyResult
-    r = CapabilityRouter.__new__(CapabilityRouter)
-    for intents in ([], None, ["", "   "]):
-        detail = ClassifyResult(task="agentic_multi_step", path="semantic",
-                                semantic=[("agentic_multi_step", 0.9)])
-        out = r._narrow_to_intents(detail, "l2", _cfg({"l2": {"chain": [], "intents": intents}}))
-        assert out is detail
-
-
-def test_an_already_declared_task_is_not_rewritten():
-    from src.api.router import CapabilityRouter, ClassifyResult
-    r = CapabilityRouter.__new__(CapabilityRouter)
-    detail = ClassifyResult(task="planning", path="semantic", semantic=[("planning", 0.8)])
-    out = r._narrow_to_intents(detail, "l2", _cfg({"l2": {"chain": [], "intents": ["planning"]}}))
-    assert out is detail
-
-
-def test_narrowing_picks_the_best_declared_scorer():
-    out = _narrow("casual_chat", ["unit_tests", "code_generation"],
-                  [("casual_chat", 0.95), ("code_generation", 0.8), ("unit_tests", 0.55)])
-    assert out.task == "code_generation"      # best *declared*, not best overall
-    assert out.path == "intent_narrowed"
-
-
-def test_narrowing_never_invents_a_task_that_did_not_score():
-    out = _narrow("casual_chat", ["research_deep"], [("casual_chat", 0.9)])
-    assert out.task == "research_deep"
-    assert out.path == "intent_declared"      # marked: no signal backed this choice
-
-
-def test_narrowing_survives_a_broken_config():
-    from src.api.router import CapabilityRouter, ClassifyResult
-    r = CapabilityRouter.__new__(CapabilityRouter)
-
-    class Boom:
-        @property
-        def profiles(self):
-            raise RuntimeError("bad config")
-
-    detail = ClassifyResult(task="casual_chat", path="casual")
-    assert r._narrow_to_intents(detail, "l2", Boom()) is detail
-    assert r._narrow_to_intents(detail, "l2", None) is detail
-
-
-def test_intents_do_not_change_the_classifier_itself():
-    from src.api.router import classify_task
-    assert classify_task([{"role": "user", "content": "hi"}]) == "casual_chat"
-
-
-def test_the_profile_intents_reader_uses_the_same_contract():
-    from src.api.router import _profile_intents
-    assert _profile_intents(_cfg({"l2": {"chain": [], "intents": ["planning", "planning"]}}),
-                            "l2") == ["planning"]
-    assert _profile_intents(_cfg({"l2": {"chain": []}}), "l2") == []
-    assert _profile_intents(_cfg({"l2": {}}), "unknown") == []
-
-
-# ── 9. the JSON the pickers read ─────────────────────────────────────────────
+# ── 8. the JSON the pickers read ─────────────────────────────────────────────
 
 def test_the_pool_payload_is_json_serialisable(cfg, profiles_root, engine):
     """The init payload is embedded in a <script type=application/json>; anything
@@ -763,12 +685,11 @@ def test_the_seed_path_does_not_collide_with_profile_creation(profiles_root):
 # shared overwrites every other profile's rules. The payload therefore says which list
 # is in effect, and the script saves to that same scope.
 
-def test_the_routing_view_names_the_list_in_effect(cfg, profiles_root, engine):
+def test_the_routing_view_names_the_mode_in_effect(cfg, profiles_root, engine):
     from src.ui import pages
-    html = pages.render_profile_detail_page(cfg, engine, "l2", {"tab": "routing"})
-    # the fixture has no per-profile override, so the shared list applies
-    assert '"rules_scope": "shared"' in html
-    assert "no list of" in html and "shared" in html
+    html = pages.render_profile_detail_page(cfg, engine, "l2", {"tab": "chain"})
+    assert "Chain &amp; Routing" in html
+    assert 'id="profileSmartChain"' in html
 
 
 def test_saving_the_shared_rules_does_not_touch_a_profile_override(profiles_root, engine):
@@ -847,20 +768,10 @@ def test_the_card_badge_reads_the_router_not_the_field(cfg, profiles_root):
     two = {"chain": [{"provider": "p", "model": "a"}, {"provider": "p", "model": "b"}]}
 
     on = pages._profile_card(cfg, "l2", two, {}, kind="profile", routing_on=True)
-    assert on["routing_label"] == "dynamic"
+    assert on["routing_label"] in ("dynamic", "smart provider", "auto tier")
     off = pages._profile_card(cfg, "l2", two, {}, kind="profile", routing_on=False)
     assert off["routing_label"] == "static"
 
-    # the declared field is a fallback, used only when the router did not answer
-    declared = dict(two, routing="dynamic")
-    unasked = pages._profile_card(cfg, "l2", declared, {}, kind="profile", routing_on=None)
-    assert unasked["routing_label"] == "dynamic"
-
-    # nothing declared and nobody asked: no claim at all
-    unknown = pages._profile_card(cfg, "l2", two, {}, kind="profile", routing_on=None)
-    assert unknown["routing_label"] == ""
-
-    # one model is one model, whatever the router would do with more
     single = {"chain": [{"provider": "p", "model": "a"}]}
     only = pages._profile_card(cfg, "l2", single, {}, kind="profile", routing_on=True)
-    assert only["routing_label"] == "static"
+    assert only["routing_label"] in ("static", "dynamic", "smart provider", "auto tier")

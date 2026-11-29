@@ -102,16 +102,12 @@ class TestSurvivorsAreIntact:
 
     KEEP_MODULES = [
         "src.api.router",
+        "src.api.smart_routing",
         "src.api.request_pipeline",
         "src.api.circuit_breaker",
-        "src.api.task_classifier",
         "src.api.conv_store",
         "src.api.key_manager",
         "src.api.alert_manager",
-        "src.api.seed_capabilities",
-        # src.api.work_cron and src.api.work_sources are NOT here any more: they
-        # were kept when the Cron and Config tabs existed, and deleted with them on
-        # 2026-10-25. Their names moved into CUT_MODULES instead.
     ]
 
     @pytest.mark.parametrize("mod", KEEP_MODULES)

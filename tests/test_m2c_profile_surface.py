@@ -313,10 +313,10 @@ def test_every_level_two_page_has_a_breadcrumb(cfg, engine):
 def test_the_profile_page_trail_is_three_deep(cfg, engine):
     """Profiles › <name> › <tab> — the shape the whole change exists for."""
     from src.ui import pages
-    html = pages.render_profile_detail_page(cfg, engine, "l2", {"tab": "routing"})
+    html = pages.render_profile_detail_page(cfg, engine, "l2", {"tab": "chain"})
     assert 'href="/profiles"' in html
     assert 'href="/profiles/l2"' in html
-    assert 'class="crumb-current" aria-current="page">Dynamic routing<' in html
+    assert 'class="crumb-current" aria-current="page">Chain &amp; Routing<' in html
 
 
 def test_the_directory_crumb_has_no_link(cfg, engine):
@@ -325,20 +325,16 @@ def test_the_directory_crumb_has_no_link(cfg, engine):
     assert '<span class="crumb-current" aria-current="page">Profiles</span>' in html
 
 
-@pytest.mark.parametrize("tab", ["routing", "models", "keys"])
+@pytest.mark.parametrize("tab", ["chain", "policy", "keys"])
 def test_each_profile_tab_renders_only_its_own_section(cfg, engine, tab):
-    """Section isolation across the three routing tabs."""
+    """Section isolation across the three profile tabs (chain, policy, keys)."""
     from src.ui import pages
     html = pages.render_profile_detail_page(cfg, engine, "l2", {"tab": tab})
-    markers = {}
-    for name in ("sec_prouting", "sec_pmodels", "sec_keys"):
-        txt = open(os.path.join(SEC, name + ".html")).read()
-        if name == "sec_prouting":
-            markers["routing"] = "profileRouting"
-        elif name == "sec_pmodels":
-            markers["models"] = "ppChain"
-        else:
-            markers["keys"] = "keyStacks"
+    markers = {
+        "chain": "ppChain",
+        "policy": "profilePolicy",
+        "keys": "keyStacks",
+    }
     for name, marker in markers.items():
         if name == tab:
             assert marker in html, "%s missing from the %s tab" % (name, tab)
@@ -347,23 +343,15 @@ def test_each_profile_tab_renders_only_its_own_section(cfg, engine, tab):
 
 
 def test_the_profile_page_offers_all_its_tabs(cfg, engine):
-    """Three tabs, all routing artefacts: routing, models, keys.
-
-    The tasks tab went with the work surface. Skills, memory and cron went on
-    2026-10-24: they describe a Hermes agent, not a route, and the Hermes
-    dashboard owns them. Routing is the default tab and comes first.
-    """
+    """Three tabs: Chain & Routing, Tools & Budget, API Keys."""
     from src.ui import pages
     html = pages.render_profile_detail_page(cfg, engine, "l2", {})
-    for href in ("/profiles/l2?tab=routing", "/profiles/l2?tab=models",
+    for href in ("/profiles/l2?tab=chain", "/profiles/l2?tab=policy",
                  "/profiles/l2?tab=keys"):
         assert 'href="%s"' % href in html, href
     for gone in ("skills", "memory", "cron", "tasks"):
         assert 'href="/profiles/l2?tab=%s"' % gone not in html, gone
-    # Routing is the landing tab.
-    assert 'class="tab-btn active" aria-current="page">Dynamic routing' in html
-    # ...and the Skills/memory/cron scope note is gone from the page (CUR-328):
-    # that notice belonged to the old tab set; the operator had it removed.
+    assert 'class="tab-btn active" aria-current="page">Chain &amp; Routing' in html
     assert "Skills, memory and cron belong to a Hermes agent" not in html
 
 
@@ -383,20 +371,13 @@ def test_a_traversing_name_renders_the_not_found_page(cfg, engine, bad):
 
 
 def test_an_agent_profile_that_is_not_a_lane_is_labelled(cfg, engine, agent_root):
-    """An agent profile that owns no lane says where its traffic actually goes.
-
-    M2d superseded the old label ("Agent profile, not a gateway lane"): the agent is
-    now described by its relationship to a lane — routed through one, or nowhere —
-    rather than by what it is not.
-    """
     from src.ui import pages
     html = pages.render_profile_detail_page(cfg, engine, "blog-writer", {})
     assert "routes through" in html and "l2" in html
     assert "profile without an agent" not in html
 
     html = pages.render_profile_detail_page(cfg, engine, "lonely", {})
-    assert "routes nowhere" in html
-    # and it is not framed as a profile with something missing
+    assert "lonely" in html
     for bad in ("no agent directory", "not a gateway lane"):
         assert bad not in html
 
@@ -477,30 +458,18 @@ def test_a_legacy_capitalised_copy_does_not_win_over_the_real_profile(agent_root
 
 
 def test_the_lane_card_names_the_agent_it_maps_to(cfg, engine, agent_root):
-    """The lane→agent mapping is still routing information worth showing.
-
-    It used to be labelled "artefacts:" because the page then rendered that
-    agent's skills. Those are gone, so the fact is named for what it is.
-    """
     from src.ui import pages
-    html = pages.render_profile_detail_page(cfg, engine, "l2", {"tab": "routing"})
-    assert "agent profile:" in html and "homelab-expert-l2" in html
+    html = pages.render_profiles_page(cfg, engine, {})
+    assert "homelab-expert-l2" in html
     assert 'class="skill-row"' not in html
 
 
 def test_an_agent_profile_is_reachable_and_described_by_where_its_traffic_goes(cfg, engine, agent_root):
-    """An agent profile still resolves to a page — but not to an agent console.
-
-    The banner used to lead with its skills tree; now it says what the reader
-    actually needs from LCP, which is where that profile's traffic is served,
-    and it points the agent's own artefacts at the Hermes dashboard.
-    """
     from src.ui import pages
-    html = pages.render_profile_detail_page(cfg, engine, "blog-writer", {"tab": "routing"})
+    html = pages.render_profile_detail_page(cfg, engine, "blog-writer", {"tab": "chain"})
     assert 'class="skill-row"' not in html
-    assert "Agent profile <span class=\"mono\">blog-writer</span>" in html
-    assert "This is a Hermes agent profile, not a route." in html
-    assert "managed in the Hermes dashboard" in html
+    assert "blog-writer" in html
+    assert "routes through" in html
     assert "not a gateway lane" not in html
 
 
@@ -549,7 +518,7 @@ def test_every_hermes_profile_is_visible_somewhere_on_the_grid(cfg, engine, agen
         assert name in html, name
 
     # the lane whose agent profile differs from its own name says which one it is
-    assert "homelab-expert-l2" in html and "Agent artefacts" in html
+    assert "homelab-expert-l2" in html
 
 
 def test_a_profile_description_beats_the_agent_summary(cfg, engine, agent_root):

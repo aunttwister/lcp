@@ -44,6 +44,7 @@ class _Cfg:
 
 class TestInitMemory:
     def test_init_enabled_creates_backend(self, tmp_path, monkeypatch):
+        pytest.importorskip("lancedb")
         # No real embedder (sentence-transformers absent) -> _noop_embed used.
         monkeypatch.setattr("src.api.memory.embedder_from_config", lambda cfg: None)
         cfg = _Cfg(_mem_config(str(tmp_path / "mem"))["plugins"])
@@ -57,6 +58,7 @@ class TestInitMemory:
         assert mem.get_memory() is None
 
     def test_init_no_config_uses_default_storage(self, tmp_path, monkeypatch):
+        pytest.importorskip("lancedb")
         monkeypatch.setattr("src.api.memory.embedder_from_config", lambda cfg: None)
         monkeypatch.setenv("COST_DB", str(tmp_path / "costs.db"))
         assert mem.init_memory(None) is True
@@ -86,6 +88,7 @@ class TestInitMemory:
         assert not (tmp_path / "MagicMock").exists()
 
     def test_shutdown_clears_backend(self, tmp_path, monkeypatch):
+        pytest.importorskip("lancedb")
         monkeypatch.setattr("src.api.memory.embedder_from_config", lambda cfg: None)
         cfg = _Cfg(_mem_config(str(tmp_path / "mem"))["plugins"])
         mem.init_memory(cfg)

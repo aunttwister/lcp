@@ -32,7 +32,7 @@ from typing import Optional
 
 from .component import Component
 from .models import PROVIDER_TYPES, ProviderType, get_session
-from .config import infer_provider_type
+from .config import infer_provider_type, is_valid_provider_type
 
 
 def now_iso() -> str:
@@ -60,7 +60,7 @@ class ProviderTypeStore:
             ).first()
         if row is None:
             return None
-        return row.type if row.type in PROVIDER_TYPES else None
+        return row.type if is_valid_provider_type(row.type) else None
 
     def type_for(self, provider: str) -> str:
         """Resolve the type: DB row, else name inference (never raises)."""
@@ -94,9 +94,9 @@ class ProviderTypeStore:
         provider to name inference.
         """
         ptype = (ptype or "").strip().lower() or None
-        if ptype is not None and ptype not in PROVIDER_TYPES:
+        if ptype is not None and not is_valid_provider_type(ptype):
             raise ValueError(
-                f"'type' must be one of {', '.join(PROVIDER_TYPES)}, got {ptype!r}"
+                f"'type' must be a valid lowercase slug (e.g. {', '.join(PROVIDER_TYPES[:6])}), got {ptype!r}"
             )
         now = now_iso()
         with get_session(self._engine) as session:
@@ -128,7 +128,7 @@ class ProviderTypeStore:
         """``{provider: type}`` for every row."""
         with get_session(self._engine) as session:
             rows = session.query(ProviderType).all()
-        return {r.provider: r.type for r in rows if r.type in PROVIDER_TYPES}
+        return {r.provider: r.type for r in rows if is_valid_provider_type(r.type)}
 
     def backfill_config(self, config) -> int:
         """Ensure a row exists for every configured provider.
@@ -153,7 +153,7 @@ class ProviderTypeStore:
             declared = ""
             if isinstance(entry, dict):
                 raw = entry.get("type")
-                if isinstance(raw, str) and raw.strip().lower() in PROVIDER_TYPES:
+                if is_valid_provider_type(raw):
                     declared = raw.strip().lower()
             ptype = declared or infer_provider_type(name)
             if not ptype:

@@ -59,39 +59,6 @@ def _setup_handler_config(temp_db):
 
 # ── Capability API: release filter + source filter ──────────────────────────
 
-class TestCapabilityApiFilter:
-    def _seed_capability(self, temp_db, model="m", task="code_generation", source="livebench", release="2026-06-25"):
-        from src.api.models import ModelCapability, get_session
-        with get_session(temp_db) as s:
-            s.add(ModelCapability(model=model, task_type=task, score=0.8, source=source,
-                                  release_label=release, updated_at="x"))
-            s.commit()
-
-    def test_release_filter(self, temp_db):
-        from tests.test_server import TestHandler, _json_body
-        self._seed_capability(temp_db)
-        h = TestHandler(path="/api/models/capability?release=2026-06-25", engine=temp_db)
-        h.do_GET()
-        assert h.send_response.call_args[0][0] == 200
-        body = _json_body(h)
-        assert "m" in body["tasks"]["code_generation"]
-        assert body["count"] == 1
-
-    def test_source_filter(self, temp_db):
-        from tests.test_server import TestHandler, _json_body
-        self._seed_capability(temp_db, source="manual", release=None)
-        h = TestHandler(path="/api/models/capability?source=manual", engine=temp_db)
-        h.do_GET()
-        assert h.send_response.call_args[0][0] == 200
-        body = _json_body(h)
-        assert "m" in body["tasks"]["code_generation"]
-
-    def test_capability_api_error_500(self, temp_db):
-        from tests.test_server import TestHandler
-        with patch("src.api.models.get_session", side_effect=RuntimeError("db down")):
-            h = TestHandler(path="/api/models/capability", engine=temp_db)
-            h.do_GET()
-        assert h.send_response.call_args[0][0] == 500
 
 
 # ── Provider discover: cookie + workspace-id enrichment ─────────────────────

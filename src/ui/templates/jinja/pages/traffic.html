@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Traffic · {{ tab_label | default('Conversations') }} — LCP{% endblock %}
+
+{% block content %}
+<h1>Traffic</h1>
+<p class="subtitle">
+  Live in-flight streams, captured conversations, request logs, routing decisions, and signed audit trails.
+</p>
+
+<div class="page-tabs">
+  <a class="tab-btn{% if tab == 'conversations' %} active{% endif %}" href="/traffic"{% if tab == 'conversations' %} aria-current="page"{% endif %}>Live &amp; Conversations</a>
+  <a class="tab-btn{% if tab == 'requests' %} active{% endif %}" href="/traffic?tab=requests"{% if tab == 'requests' %} aria-current="page"{% endif %}>Requests</a>
+  <a class="tab-btn{% if tab == 'decisions' %} active{% endif %}" href="/traffic?tab=decisions"{% if tab == 'decisions' %} aria-current="page"{% endif %}>Routing log</a>
+  <a class="tab-btn{% if tab == 'evidence' %} active{% endif %}" href="/traffic?tab=evidence"{% if tab == 'evidence' %} aria-current="page"{% endif %}>Audit &amp; Evidence</a>
+</div>
+
+{% include "sections/sec_conversations.html" %}
+{% include "sections/sec_logs.html" %}
+{% include "sections/sec_evidence.html" %}
+{% endblock %}
+
+{% block scripts %}
+{% include "sections/sec_conversations_script.html" %}
+{% include "sections/sec_logs_script.html" %}
+{% endblock %}

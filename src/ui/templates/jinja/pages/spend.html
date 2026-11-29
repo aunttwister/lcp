@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Spend &amp; Alerts · {{ tab_label | default('Usage') }} — LCP{% endblock %}
+
+{% block head_extra %}
+{% include "sections/sec_usage_head.html" %}
+{% include "sections/sec_alerts_head.html" %}
+{% endblock %}
+
+{% block content %}
+<h1>Spend &amp; Alerts</h1>
+<p class="subtitle">
+  Provider balances and usage breakdowns, spend budgets across profiles and keys, and active alert thresholds.
+</p>
+
+<div class="page-tabs">
+  <a class="tab-btn{% if tab == 'usage' %} active{% endif %}" href="/spend"{% if tab == 'usage' %} aria-current="page"{% endif %}>Usage &amp; Balances</a>
+  <a class="tab-btn{% if tab == 'budgets' %} active{% endif %}" href="/spend?tab=budgets"{% if tab == 'budgets' %} aria-current="page"{% endif %}>Budgets</a>
+  <a class="tab-btn{% if tab == 'alerts' %} active{% endif %}" href="/spend?tab=alerts"{% if tab == 'alerts' %} aria-current="page"{% endif %}>Alerts &amp; Thresholds</a>
+</div>
+
+{% include "sections/sec_usage.html" %}
+{% include "sections/sec_budgets.html" %}
+{% include "sections/sec_alerts.html" %}
+{% endblock %}
+
+{% block scripts %}
+{% include "sections/sec_usage_script.html" %}
+{% include "sections/sec_budgets_script.html" %}
+{% include "sections/sec_alerts_script.html" %}
+{% endblock %}

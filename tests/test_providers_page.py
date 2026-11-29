@@ -65,20 +65,14 @@ def test_the_tab_strip_is_server_rendered_links(cfg, engine):
     html = page(cfg, engine)
     strip = html.split('<div class="page-tabs">')[1].split("</div>")[0]
     assert re.findall(r'href="([^"]+)"', strip) == [
-        "/providers", "/providers?tab=config",
-        "/providers?tab=routing", "/providers?tab=capabilities"]
+        "/providers", "/providers?tab=health", "/providers?tab=capabilities"]
     assert [m for m in re.findall(r'>([^<]+)</a>', strip)] == [
-        "Health", "Configuration", "Routing", "Capabilities"]
+        "Endpoints", "Health &amp; Failovers", "Model Capabilities"]
 
 
 def test_the_client_side_tab_switcher_is_gone(cfg, engine):
-    """`switchProvTab` + the `#hash` deep link existed to fake a URL client-side.
-
-    Asserted on the SHIPPED page, not the source: the file names the retired helper
-    in a comment explaining why it went, and a grep over the source cannot tell a
-    comment from code. The served HTML can.
-    """
-    for pane in ("health", "config", "routing", "capabilities"):
+    """`switchProvTab` + the `#hash` deep link existed to fake a URL client-side."""
+    for pane in ("config", "health", "capabilities"):
         html = page(cfg, engine, {"tab": pane})
         for dead in ("switchProvTab", "applyHashTab", "window.location.hash"):
             assert dead not in html, (pane, dead)
@@ -86,32 +80,31 @@ def test_the_client_side_tab_switcher_is_gone(cfg, engine):
 
 def test_each_tab_marks_itself_active_and_the_request_decides_which(cfg, engine):
     for params, href in (({}, "/providers"),
-                         ({"tab": "config"}, "/providers?tab=config"),
-                         ({"tab": "routing"}, "/providers?tab=routing"),
+                         ({"tab": "config"}, "/providers"),
+                         ({"tab": "health"}, "/providers?tab=health"),
                          ({"tab": "capabilities"}, "/providers?tab=capabilities")):
         html = page(cfg, engine, params)
         active = re.findall(r'class="tab-btn active" href="([^"]+)"', html)
         assert active == [href], params
 
 
-def test_an_unknown_tab_falls_back_to_health(cfg, engine):
+def test_an_unknown_tab_falls_back_to_config(cfg, engine):
     """"?tab=licenses" has never existed; it lands on the default, never a blank page."""
     html = page(cfg, engine, {"tab": "licenses"})
-    assert 'id="providerHealthBody"' in html
+    assert 'id="providersBody"' in html
 
 
 def test_the_page_carries_a_breadcrumb(cfg, engine):
     html = page(cfg, engine, {"tab": "config"})
     assert '<nav class="breadcrumbs"' in html
-    assert ">Configuration<" in html
+    assert ">Endpoints<" in html
 
 
 # ── 2. one panel, one script per tab ────────────────────────────────────────
 
 PANES = {
-    "health": ("providerHealthBody", "phProbeNow", "failoverBody"),
     "config": ("providersBody", "provForm", "provPreset"),
-    "routing": ("routingRulesRows", "routingProfile", "routingEnabled"),
+    "health": ("providerHealthBody", "phProbeNow", "failoverBody"),
     "capabilities": ("capsRows", "capsError"),
 }
 
@@ -133,12 +126,10 @@ def test_a_tab_ships_only_its_own_script(cfg, engine, pane):
     html = page(cfg, engine, {"tab": pane})
     own = {"health": "function phRender(",
            "config": "function saveProvider(",
-           "routing": "function renderRoutingRules(",
            "capabilities": "function loadCaps("}[pane]
     assert own in html, (pane, own)
     for other, symbol in (("health", "function phRender("),
                           ("config", "function saveProvider("),
-                          ("routing", "function renderRoutingRules("),
                           ("capabilities", "function loadCaps(")):
         if other != pane:
             assert symbol not in html, (pane, "ships", symbol)
@@ -160,21 +151,19 @@ def test_the_panels_are_cards_and_the_styles_came_out_of_the_markup(cfg, engine)
     assert "<style>" in head
     for rule in (".ph-matrix", ".ph-sum-row", ".ph-tag-warn", ".ph-cellpanel"):
         assert rule in head, rule
-    html = page(cfg, engine, {"tab": "routing"})
-    assert html.count('class="card"') >= 4, "routing panels must be cards"
 
 
 def test_the_summary_is_one_card_not_five_boxes(cfg, engine):
     """Five same-weight metric boxes for five integers made nothing important."""
-    html = page(cfg, engine)
+    html = page(cfg, engine, {"tab": "health"})
     assert 'class="card ph-sum"' in html
     assert html.count('class="metric-card') == 0
 
 
-def test_the_header_widget_is_not_suppressed_on_providers(cfg, engine):
-    """It was suppressed on Models because that page was a board. Providers is not."""
+def test_the_topbar_status_pill_renders_on_providers(cfg, engine):
+    """The live gateway status pill lives in the sticky topbar on every page."""
     html = page(cfg, engine)
-    assert 'id="pluginHeaderBadge"' in html
+    assert 'id="gwStatusPill"' in html
 
 
 # ── 4. the nav and the removed page ────────────────────────────────────────
@@ -184,14 +173,12 @@ def test_providers_replaced_models_in_the_nav(cfg, engine):
     nav = page(cfg, engine).split('class="sidebar-nav"')[1].split("</nav>")[0]
     assert 'href="/providers"' in nav
     assert 'href="/models"' not in nav
-    assert 'href="/providers" class="active" aria-current="page">Providers<' in nav
+    assert 'href="/providers" class="active" aria-current="page"' in nav
+    assert "<span>Providers</span>" in nav
 
 
-def test_the_models_page_template_is_gone_and_the_board_is_not(cfg, engine):
+def test_the_models_page_template_is_gone(cfg, engine):
     assert not os.path.exists(os.path.join(TEMPLATES, "pages", "models.html"))
     assert not os.path.exists(os.path.join(SECTIONS, "sec_models.html"))
     assert not os.path.exists(os.path.join(SECTIONS, "sec_models_script.html"))
-    # the board itself survives on the tab that owns it
-    from src.ui.pages import render_routing_definitions_page
-    boards = render_routing_definitions_page(cfg, engine, {"tab": "boards"})
-    assert 'id="ltTable"' in boards or 'id="lbTable"' in boards
+    assert not os.path.exists(os.path.join(TEMPLATES, "pages", "routingdefs.html"))

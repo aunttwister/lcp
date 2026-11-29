@@ -130,114 +130,14 @@ class TestReasoningStorePrune:
 
 # ── Endpoint: manual score edge cases ────────────────────────────────────────
 
-class TestManualScoreEdges:
-    def _handler(self, temp_db, body):
-        from tests.test_server import TestHandler
-        return TestHandler(path="/api/models/capability/manual", method="POST",
-                           engine=temp_db, body=body)
-
-    def test_missing_model(self, temp_db):
-        from tests.test_server import TestHandler
-        h = TestHandler(path="/api/models/capability/manual", method="POST",
-                        engine=temp_db, body=json.dumps({"scores": {"t": 1.0}}))
-        h.do_POST()
-        assert h.send_response.call_args[0][0] == 400
-
-    def test_empty_scores(self, temp_db):
-        from tests.test_server import TestHandler
-        h = TestHandler(path="/api/models/capability/manual", method="POST",
-                        engine=temp_db, body=json.dumps({"model": "m", "scores": {}}))
-        h.do_POST()
-        assert h.send_response.call_args[0][0] == 400
-
-    def test_non_numeric_score(self, temp_db):
-        from tests.test_server import TestHandler
-        h = TestHandler(path="/api/models/capability/manual", method="POST",
-                        engine=temp_db, body=json.dumps({"model": "m", "scores": {"t": "abc"}}))
-        h.do_POST()
-        assert h.send_response.call_args[0][0] == 400
-
-    def test_normalizes_0_100_and_updates(self, temp_db):
-        from tests.test_server import TestHandler
-        from src.api.models import get_session, ModelCapability
-        body = json.dumps({"model": "m", "release": "2026-01-01", "scores": {"code_generation": 85.0}})
-        h = TestHandler(path="/api/models/capability/manual", method="POST",
-                        engine=temp_db, body=body)
-        h.do_POST()
-        assert h.send_response.call_args[0][0] == 200
-        # Update again → upsert (still one row).
-        h2 = TestHandler(path="/api/models/capability/manual", method="POST",
-                         engine=temp_db, body=body)
-        h2.do_POST()
-        with get_session(temp_db) as s:
-            rows = s.query(ModelCapability).filter_by(model="m", source="manual").all()
-            assert len(rows) == 1
-            assert rows[0].score == 0.85
 
 
 # ── Endpoint: bundled leaderboard seed (semantic-routing gate exit) ─────────
 
-class TestCapabilitySeedEndpoint:
-    def test_seed_bundled_leaderboard(self, temp_db):
-        """POST /api/models/capability/seed imports the bundled snapshot."""
-        from tests.test_server import TestHandler
-        from src.api.models import get_session, ModelCapability
-        h = TestHandler(path="/api/models/capability/seed", method="POST",
-                        engine=temp_db, body="{}")
-        h.do_POST()
-        assert h.send_response.call_args[0][0] == 200
-        with get_session(temp_db) as s:
-            rows = s.query(ModelCapability).filter(ModelCapability.source == "livebench").all()
-            assert len(rows) > 0
 
 
 # ── Endpoint: registry upsert quantization + update ─────────────────────────
 
-class TestRegistryUpsertEdges:
-    @staticmethod
-    def _ensure_mi_schema(engine):
-        """Create the ``mi_*`` tables the registry endpoint reads and writes.
-
-        ``Base.metadata.create_all`` only builds the SQLAlchemy tables; the
-        registry now lives in ``mi_models`` / ``mi_model_names`` (migration 034),
-        which SQLAlchemy does not map. Mirror that schema on the temp DB so the
-        endpoint has somewhere to write, exactly as a migrated prod DB would.
-        """
-        import sqlite3 as _sqlite3
-        from tests._model_names_fixtures import mi_schema
-        mi_schema(_sqlite3.connect(engine.url.database)).close()
-
-    def test_upsert_detects_quantization(self, temp_db):
-        from tests.test_server import TestHandler
-        from src.api import model_names
-        self._ensure_mi_schema(temp_db)
-        body = json.dumps({
-            "logical_name": "qwen3.6-27b-q4_k_m",
-            "benchmark_key": "qwen3.6-27b-q4_k_m",
-            "provider_mappings": {},
-        })
-        h = TestHandler(path="/api/models/registry", method="POST", engine=temp_db, body=body)
-        h.do_POST()
-        assert h.send_response.call_args[0][0] == 200
-        entries = {e["logical_name"]: e for e in model_names.registry_entries(temp_db)}
-        assert entries["qwen3.6-27b-q4_k_m"]["quantization"] == "Q4_K_M"
-
-    def test_upsert_updates_existing(self, temp_db):
-        from tests.test_server import TestHandler, _json_body
-        self._ensure_mi_schema(temp_db)
-        body = json.dumps({
-            "logical_name": "deepseek-v4-pro",
-            "benchmark_key": "deepseek-v4-pro",
-            "provider_mappings": {"deepseek": "deepseek-v4-pro"},
-            "active_release": "2099-01-01",
-        })
-        h = TestHandler(path="/api/models/registry", method="POST", engine=temp_db, body=body)
-        h.do_POST()
-        assert _json_body(h)["action"] == "created"
-        # Second upsert → updated.
-        h2 = TestHandler(path="/api/models/registry", method="POST", engine=temp_db, body=body)
-        h2.do_POST()
-        assert _json_body(h2)["action"] == "updated"
 
 
 # ── Endpoint: usage totals + setup page ─────────────────────────────────────

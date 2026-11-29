@@ -700,12 +700,11 @@ class TestStaticEndpoints:
         assert _status(h) == 200
 
     def test_page_activity(self, temp_db):
-        """A bare /activity IS the Activity page (default tab: logs). Only an
-        explicit ?tab=overview redirects to the homepage — the sidebar's own
-        link must not bounce off its target (CUR-330, operator 2026-11-07)."""
+        """Legacy /activity redirects to /traffic?tab=requests."""
         h = TestHandler(path="/activity", engine=temp_db)
         h.do_GET()
-        assert _status(h) == 200
+        assert _status(h) == 302
+        assert _header(h, "Location") == "/traffic?tab=requests"
 
     def test_page_activity_overview_tab_redirects(self, temp_db):
         """The legacy ?tab=overview bookmark still redirects to `/`."""
@@ -747,12 +746,12 @@ class TestStaticEndpoints:
         assert _status(h) == 200
         assert _header(h, "Content-Type").startswith("text/html")
 
-    def test_page_models_redirects_to_the_board(self, temp_db):
-        """CUR-358: /models has no page. Its leaderboard is Arena boards' own partial."""
+    def test_page_models_redirects_to_providers(self, temp_db):
+        """Legacy /models redirects to /providers?tab=capabilities."""
         h = TestHandler(path="/models", engine=temp_db)
         h.do_GET()
         assert _status(h) == 302
-        assert _header(h, "Location") == "/routing-definitions?tab=boards"
+        assert _header(h, "Location") == "/providers?tab=capabilities"
 
     def test_page_models_providers_bookmark_lands_on_providers(self, temp_db):
         """`/models?tab=providers` was a real URL for months — it must not 404."""
@@ -766,12 +765,16 @@ class TestStaticEndpoints:
         h.do_GET()
         assert _status(h) == 200
 
-    def test_page_usage_serves_its_own_page(self, temp_db):
-        """M2b: Usage is its own page again, outside Activity."""
+    def test_page_usage_redirects_to_spend(self, temp_db):
+        """Legacy /usage redirects to /spend?tab=usage; /spend serves 200 HTML."""
         h = TestHandler(path="/usage", engine=temp_db)
         h.do_GET()
-        assert _status(h) == 200
-        assert _header(h, "Content-Type").startswith("text/html")
+        assert _status(h) == 302
+        assert _header(h, "Location") == "/spend"
+        s = TestHandler(path="/spend", engine=temp_db)
+        s.do_GET()
+        assert _status(s) == 200
+        assert _header(s, "Content-Type").startswith("text/html")
 
     def test_legacy_work_pages_redirect_into_profiles(self, temp_db):
         """Cron and Config stopped being pages: their URLs land on the directory.
@@ -798,29 +801,27 @@ class TestStaticEndpoints:
         assert _status(h) == 302
         assert _header(h, "Location") == "/profiles"
 
-    def test_page_logs_redirects_and_keeps_the_realm(self, temp_db):
-        """A bookmarked realm survives the merge: ?view= rides along."""
+    def test_page_logs_redirects_to_traffic(self, temp_db):
+        """Legacy /logs redirects into /traffic preserving realm."""
         h = TestHandler(path="/logs?view=requests", engine=temp_db)
         h.do_GET()
         assert _status(h) == 302
         loc = _header(h, "Location")
-        assert loc.startswith("/activity?")
-        assert "tab=logs" in loc and "view=requests" in loc
+        assert loc.startswith("/traffic")
 
     def test_merged_page_tabs_serve(self, temp_db):
-        """Every tab of the merged pages renders (M2), and the M2c retired ones land."""
-        # M2c: /profiles?tab=keys|cron redirect to the profile directory instead of
-        # rendering a tab that no longer exists.
+        """Every tab of the unified pages renders 200, and legacy URLs redirect."""
         for path in ("/profiles?tab=keys", "/profiles?tab=cron"):
             h = TestHandler(path=path, engine=temp_db)
             h.do_GET()
             assert _status(h) == 302, path
             assert _header(h, "Location") == "/profiles", path
-        for path in ("/profiles?tab=config", "/providers?tab=health",
-                     "/providers?tab=config", "/providers?tab=routing",
+        for path in ("/providers?tab=config", "/providers?tab=health",
                      "/providers?tab=capabilities",
-                     "/activity?tab=usage", "/activity?tab=logs",
-                     "/activity?tab=logs&view=decisions"):
+                     "/traffic?tab=conversations", "/traffic?tab=requests",
+                     "/traffic?tab=decisions", "/traffic?tab=evidence",
+                     "/spend?tab=usage", "/spend?tab=budgets", "/spend?tab=alerts",
+                     "/settings"):
             h = TestHandler(path=path, engine=temp_db)
             h.do_GET()
             assert _status(h) == 200, path

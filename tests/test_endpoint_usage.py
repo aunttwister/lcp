@@ -330,27 +330,27 @@ class TestLogsApi:
 # ── Page routes ───────────────────────────────────────────────────────────
 
 class TestPageRoutes:
-    def test_usage_page_serves_its_own_page(self, temp_db):
-        """M2b: Usage left Activity and is a page again — 200, not a redirect."""
+    def test_usage_page_redirects_to_spend(self, temp_db):
+        """Legacy /usage redirects to unified Spend & Alerts (?tab=usage)."""
         _seed(temp_db)
         h = TestHandler(path="/usage", engine=temp_db)
         h.do_GET()
-        assert _status(h) == 200
+        assert _status(h) == 302
+        spend = TestHandler(path="/spend?tab=usage", engine=temp_db)
+        spend.do_GET()
+        assert _status(spend) == 200
 
-    def test_logs_page_redirects_to_activity(self, temp_db):
+    def test_logs_page_redirects_to_traffic(self, temp_db):
         _seed(temp_db)
         h = TestHandler(path="/logs", engine=temp_db)
         h.do_GET()
         assert _status(h) == 302
 
-    def test_activity_page_serves(self, temp_db):
+    def test_activity_page_redirects_to_traffic_and_home(self, temp_db):
         _seed(temp_db)
-        # CUR-330: a bare /activity renders the Activity page now; only the
-        # explicit legacy overview URL redirects to the homepage (`/`), which
-        # itself serves 200.
         h = TestHandler(path="/activity", engine=temp_db)
         h.do_GET()
-        assert _status(h) == 200
+        assert _status(h) == 302
         h = TestHandler(path="/activity?tab=overview", engine=temp_db)
         h.do_GET()
         assert _status(h) == 302
@@ -360,14 +360,17 @@ class TestPageRoutes:
         home = TestHandler(path="/", engine=temp_db)
         home.do_GET()
         assert _status(home) == 200
-        logs = TestHandler(path="/activity?tab=logs", engine=temp_db)
-        logs.do_GET()
-        assert _status(logs) == 200
+        traffic = TestHandler(path="/traffic?tab=requests", engine=temp_db)
+        traffic.do_GET()
+        assert _status(traffic) == 200
 
-    def test_alerts_page(self, temp_db):
+    def test_alerts_page_redirects_to_spend(self, temp_db):
         h = TestHandler(path="/alerts", engine=temp_db)
         h.do_GET()
-        assert _status(h) == 200
+        assert _status(h) == 302
+        spend = TestHandler(path="/spend?tab=alerts", engine=temp_db)
+        spend.do_GET()
+        assert _status(spend) == 200
 
 
 # ── Provider test endpoint ─────────────────────────────────────────────────

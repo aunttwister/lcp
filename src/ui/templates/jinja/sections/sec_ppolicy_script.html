@@ -1,0 +1,127 @@
+{% if tab == 'policy' %}
+<script>
+(function () {
+  var root = document.getElementById('profilePolicy');
+  if (!root || !document.getElementById('polToolsList')) return;
+  var PROFILE = root.getAttribute('data-profile');
+  var cfgEl = document.getElementById('profile-config');
+  var CFG = cfgEl ? JSON.parse(cfgEl.textContent || '{}') : {};
+  var tools = (CFG.forbidden_tools || []).slice();
+
+  function el(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+  }
+  function say(id, msg, ok) {
+    var n = el(id);
+    if (!n) return;
+    n.textContent = msg || '';
+    n.style.color = ok ? 'hsl(var(--green-fg))' : (msg ? 'hsl(var(--red-fg))' : '');
+  }
+
+  function renderTools() {
+    var host = el('polToolsList');
+    var cnt = el('polToolsCount');
+    if (cnt) cnt.textContent = tools.length + ' blocked';
+    if (!tools.length) {
+      host.innerHTML = '<span class="muted" style="font-size:0.78rem">No tools blocked — all declared client tools pass through.</span>';
+      return;
+    }
+    host.innerHTML = tools.map(function (t, i) {
+      return '<span class="sc-tool-chip">' + esc(t) +
+        '<button type="button" aria-label="Unblock ' + esc(t) + '" onclick="polRemoveTool(' + i + ')">×</button></span>';
+    }).join('');
+  }
+
+  function saveTools() {
+    say('polToolStatus', 'Saving…', true);
+    api('PUT', '/api/profiles/' + encodeURIComponent(PROFILE), { forbidden_tools: tools }).then(function (d) {
+      if (d && d.error) { say('polToolStatus', d.error, false); return; }
+      say('polToolStatus', 'Tool firewall updated.', true);
+    }).catch(function () { say('polToolStatus', 'Save failed.', false); });
+  }
+
+  window.polAddTool = function () {
+    var inp = el('polNewTool');
+    var val = (inp.value || '').trim();
+    if (!val) return;
+    val.split(',').forEach(function (part) {
+      var t = part.trim();
+      if (t && tools.indexOf(t) < 0) tools.push(t);
+    });
+    inp.value = '';
+    renderTools();
+    saveTools();
+  };
+
+  window.polQuickTool = function (name) {
+    if (tools.indexOf(name) >= 0) return;
+    tools.push(name);
+    renderTools();
+    saveTools();
+  };
+
+  window.polRemoveTool = function (i) {
+    tools.splice(i, 1);
+    renderTools();
+    saveTools();
+  };
+
+  window.polSaveMeta = function () {
+    var desc = (el('polDesc').value || '').trim();
+    var authReq = el('polAuthReq').checked;
+    say('polMetaStatus', 'Saving…', true);
+    api('PUT', '/api/profiles/' + encodeURIComponent(PROFILE), {
+      description: desc,
+      auth_required: authReq
+    }).then(function (d) {
+      if (d && d.error) { say('polMetaStatus', d.error, false); return; }
+      var pill = el('polAuthPill');
+      if (pill) {
+        pill.textContent = authReq ? 'API key required' : 'Open (no key)';
+        pill.classList.toggle('accent', authReq);
+      }
+      say('polMetaStatus', 'Saved.', true);
+    }).catch(function () { say('polMetaStatus', 'Save failed.', false); });
+  };
+
+  // Load & save profile budget
+  api('GET', '/api/profiles/' + encodeURIComponent(PROFILE) + '/budget').then(function (d) {
+    var b = d && d.budget;
+    var pill = el('polBudgetPill');
+    if (b && b.amount > 0) {
+      el('polBgtAmt').value = b.amount;
+      el('polBgtAct').value = b.action || 'log';
+      el('polBgtThr').value = b.threshold_pct || '50,80,90';
+      if (pill) pill.textContent = '$' + Number(b.current_spend || 0).toFixed(2) + ' / $' + Number(b.amount).toFixed(2);
+    } else {
+      el('polBgtAmt').value = '';
+      el('polBgtThr').value = '50,80,90';
+      if (pill) pill.textContent = 'Unlimited';
+    }
+  }).catch(function () {
+    var pill = el('polBudgetPill');
+    if (pill) pill.textContent = 'Unlimited';
+  });
+
+  window.polSaveBudget = function () {
+    var amt = parseFloat(el('polBgtAmt').value) || 0;
+    var act = el('polBgtAct').value;
+    var thr = (el('polBgtThr').value || '50,80,90').trim();
+    say('polBgtStatus', 'Saving…', true);
+    api('PUT', '/api/profiles/' + encodeURIComponent(PROFILE) + '/budget', {
+      amount: amt, action: act, threshold_pct: thr, period: 'monthly'
+    }).then(function (d) {
+      if (d && d.error) { say('polBgtStatus', d.error, false); return; }
+      var pill = el('polBudgetPill');
+      if (pill) pill.textContent = amt > 0 ? ('$0.00 / $' + amt.toFixed(2)) : 'Unlimited';
+      say('polBgtStatus', amt > 0 ? 'Budget saved.' : 'Budget removed (unlimited).', true);
+    }).catch(function () { say('polBgtStatus', 'Save failed.', false); });
+  };
+
+  renderTools();
+})();
+</script>
+{% endif %}

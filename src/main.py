@@ -147,8 +147,9 @@ def main():
     # instead: the read path must not depend on a write having happened first.
     # Measured 2026-11-28 on a clean volume.
     try:
-        from .api import conv_store
+        from .api import conv_store, work_conversations
         conv_store.ensure_store()
+        work_conversations.ensure_schema()
     except Exception:  # noqa: BLE001 — a broken store must not stop the gateway
         logger.warning("conv_store_boot_schema_failed", error=True)
     t0 = _startup_step("db_init", t0)

@@ -1,0 +1,252 @@
+{% if tab == 'chain' %}
+<script id="ppool-init" type="application/json">{{ pool | tojson }}</script>
+<script id="prouting-init" type="application/json">{{ routing | tojson }}</script>
+<script id="psmart-init" type="application/json">{{ smart | tojson }}</script>
+<script>
+(function () {
+  var root = document.getElementById('profileSmartChain');
+  if (!root || !document.getElementById('ppChain')) return;
+  var PROFILE = root.getAttribute('data-profile');
+  var POOL = JSON.parse(document.getElementById('ppool-init').textContent || '{}');
+  var ROUTING = JSON.parse(document.getElementById('prouting-init').textContent || '{}');
+  var SMART = JSON.parse(document.getElementById('psmart-init').textContent || '{}');
+  var RULES_SCOPE = ROUTING.rules_scope || 'shared';
+
+  var currentMode = (SMART.profile && SMART.profile.mode) || 'static';
+  var chain = (POOL.chain || []).map(function (s) {
+    return { provider: s.provider, model: s.model, enabled: s.enabled !== false };
+  });
+
+  function el(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+  }
+  function say(node, text, ok) {
+    if (!node) return;
+    node.textContent = text || '';
+    node.style.color = ok ? 'hsl(var(--green-fg))' : (text ? 'hsl(var(--red-fg))' : '');
+  }
+  function modelChip(name) {
+    var m = String(name == null ? '' : name);
+    var fam = (m.match(/^(deepseek|glm|claude|gpt|qwen|kimi|gemini)/i) || [])[1] || '';
+    return '<span class="pmodel-key mono" data-family="' + fam.toLowerCase() +
+      '" title="' + esc(m) + '">' + esc(m) + '</span>';
+  }
+
+  // ── 3-Mode Routing Selector ──
+  window.scSelectMode = function (mode) {
+    currentMode = mode;
+    document.querySelectorAll('.sc-mode-opt').forEach(function (btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-mode') === mode);
+    });
+    var panel = el('scAutoTierPanel');
+    if (panel) panel.style.display = (mode === 'auto_tier') ? '' : 'none';
+    say(el('scModeStatus'), 'Unsaved change — click Save routing mode.', true);
+  };
+
+  window.scSaveMode = function () {
+    var btn = el('scSaveModeBtn');
+    var st = el('scModeStatus');
+    var tiers = {
+      trivial: el('scTierTrivial') ? el('scTierTrivial').value : '',
+      standard: el('scTierStandard') ? el('scTierStandard').value : '',
+      complex: el('scTierComplex') ? el('scTierComplex').value : ''
+    };
+    if (btn) btn.disabled = true;
+    say(st, 'Saving…', true);
+    api('POST', '/api/routing/smart/profile', {
+      profile: PROFILE,
+      mode: currentMode,
+      tiers: tiers
+    }).then(function (d) {
+      if (d && d.ok) {
+        var pill = el('scModePill');
+        if (pill) {
+          pill.textContent = currentMode === 'auto_tier' ? 'Auto Tier (AI)'
+            : (currentMode === 'smart_provider' ? 'Smart Provider' : 'Static Fallback');
+          pill.classList.toggle('on', currentMode !== 'static');
+        }
+        say(st, 'Saved — applies to new requests immediately.', true);
+      } else {
+        say(st, (d && d.error) || 'Save failed.', false);
+      }
+    }).catch(function () {
+      say(st, 'Save failed.', false);
+    }).finally(function () {
+      if (btn) btn.disabled = false;
+    });
+  };
+
+  // Sync Auto Tier dropdown options whenever the pool changes
+  function syncTierDropdowns() {
+    var unique = [];
+    chain.forEach(function (s) {
+      if (s.model && unique.indexOf(s.model) < 0) unique.push(s.model);
+    });
+    ['scTierTrivial', 'scTierStandard', 'scTierComplex'].forEach(function (id) {
+      var sel = el(id);
+      if (!sel) return;
+      var cur = sel.value;
+      var opts = '<option value="">— pool step #1 —</option>' + unique.map(function (m) {
+        return '<option value="' + esc(m) + '"' + (m === cur ? ' selected' : '') + '>' + esc(m) + '</option>';
+      }).join('');
+      sel.innerHTML = opts;
+    });
+  }
+
+  // ── Ordered Fallback Chain ──
+  function renderChain() {
+    var countEl = el('scStepCount');
+    if (countEl) countEl.textContent = chain.length + ' step' + (chain.length === 1 ? '' : 's');
+
+    var html = '<table><thead><tr>' +
+      '<th scope="col" style="width:2.5rem">#</th>' +
+      '<th scope="col">Provider</th>' +
+      '<th scope="col">Model</th>' +
+      '<th scope="col" style="width:5.5rem">Priority</th>' +
+      '<th scope="col" style="width:3rem"></th>' +
+      '</tr></thead><tbody>';
+
+    if (!chain.length) {
+      html += '<tr><td colspan="5" class="empty">No models in this chain yet. Add one below.</td></tr>';
+    }
+    chain.forEach(function (s, i) {
+      var atTop = i === 0, atBottom = i === chain.length - 1;
+      html += '<tr>' +
+        '<td class="mono muted">' + (i + 1) + '</td>' +
+        '<td><b>' + esc(s.provider) + '</b></td>' +
+        '<td>' + modelChip(s.model) + '</td>' +
+        '<td><div class="pp-order-btn" role="group" aria-label="Reorder ' + esc(s.model) + '">' +
+          '<button type="button" class="pp-order-half" aria-label="Move up"' + (atTop ? ' disabled' : '') + ' onclick="ppMove(' + i + ',-1)">↑</button>' +
+          '<span class="pp-order-div" aria-hidden="true"></span>' +
+          '<button type="button" class="pp-order-half" aria-label="Move down"' + (atBottom ? ' disabled' : '') + ' onclick="ppMove(' + i + ',1)">↓</button>' +
+        '</div></td>' +
+        '<td style="text-align:right"><button type="button" class="btn-sm" aria-label="Remove step" onclick="ppRemove(' + i + ')">✕</button></td>' +
+        '</tr>';
+    });
+    html += '</tbody></table>';
+    el('ppChain').innerHTML = html;
+    syncTierDropdowns();
+  }
+
+  function saveChain() {
+    say(el('ppStatus'), 'Saving…', true);
+    api('PUT', '/api/chains/' + encodeURIComponent(PROFILE), { chain: chain }).then(function (d) {
+      if (d && d.error) { say(el('ppStatus'), d.error, false); return; }
+      say(el('ppStatus'), 'Chain updated.', true);
+    }).catch(function () { say(el('ppStatus'), 'Save failed.', false); });
+  }
+
+  window.ppMove = function (idx, delta) {
+    var target = idx + delta;
+    if (target < 0 || target >= chain.length) return;
+    var tmp = chain[idx];
+    chain[idx] = chain[target];
+    chain[target] = tmp;
+    renderChain();
+    saveChain();
+  };
+
+  window.ppRemove = function (idx) {
+    chain.splice(idx, 1);
+    renderChain();
+    saveChain();
+  };
+
+  function modelsFor(p) {
+    var hit = (POOL.catalogue || []).filter(function (c) { return c.provider === p; })[0];
+    return hit ? (hit.models || []) : [];
+  }
+
+  function renderModels() {
+    var p = el('ppProvider').value;
+    var ms = modelsFor(p);
+    el('ppModel').innerHTML = ms.length
+      ? ms.map(function (m) { return '<option value="' + esc(m) + '">' + esc(m) + '</option>'; }).join('')
+      : '<option value="">(no models declared)</option>';
+    var hit = (POOL.catalogue || []).filter(function (c) { return c.provider === p; })[0];
+    el('ppKeyNote').textContent = (hit && !hit.has_key && hit.key_env)
+      ? ('Note: ' + hit.key_env + ' not in env (check Providers if stored in DB)')
+      : '';
+  }
+
+  window.ppAdd = function () {
+    var prov = el('ppProvider').value;
+    var model = el('ppModel').value;
+    if (!prov || !model) return;
+    chain.push({ provider: prov, model: model, enabled: true });
+    renderChain();
+    saveChain();
+  };
+
+  // ── Deterministic Rules ──
+  function renderRules() {
+    var rows = ROUTING.rules || [];
+    var cnt = el('scRulesCount');
+    if (cnt) cnt.textContent = rows.length + ' rule' + (rows.length === 1 ? '' : 's');
+
+    var html = '<table><thead><tr>' +
+      '<th scope="col">Signal</th><th scope="col">Action</th><th scope="col">Provider</th>' +
+      '<th scope="col">Model</th><th scope="col">Scope</th><th scope="col"></th>' +
+      '</tr></thead><tbody>';
+    if (!rows.length) {
+      html += '<tr><td colspan="6" class="empty">No deterministic rules yet.</td></tr>';
+    }
+    rows.forEach(function (r, i) {
+      var actCls = r.action === 'block' ? 'badge-error' : 'badge-success';
+      html += '<tr>' +
+        '<td class="mono">' + esc(r.task || '*') + '</td>' +
+        '<td><span class="badge ' + actCls + '">' + esc(r.action) + '</span></td>' +
+        '<td class="mono">' + esc(r.provider || '*') + '</td>' +
+        '<td class="mono">' + esc(r.model || 'any') + '</td>' +
+        '<td class="mono muted">' + esc(r.profile || '*') + '</td>' +
+        '<td style="text-align:right"><button type="button" class="btn-sm" onclick="prouRemoveRule(' + i + ')">✕</button></td>' +
+        '</tr>';
+    });
+    html += '</tbody></table>';
+    el('prouRules').innerHTML = html;
+  }
+
+  function persistRules() {
+    say(el('prouRuleStatus'), 'Saving…', true);
+    var body = { rules: ROUTING.rules };
+    if (RULES_SCOPE === 'profile') body.profile = PROFILE;
+    api('POST', '/api/routing/rules', body).then(function (d) {
+      if (d && d.error) { say(el('prouRuleStatus'), d.error, false); return; }
+      say(el('prouRuleStatus'), 'Rules saved.', true);
+    }).catch(function () { say(el('prouRuleStatus'), 'Save failed.', false); });
+  }
+
+  window.prouAddRule = function () {
+    var task = (el('prouRuleTask').value || '').trim() || '*';
+    var action = el('prouRuleAction').value;
+    var provider = el('prouRuleProvider').value;
+    var model = (el('prouRuleModel').value || '').trim() || null;
+    ROUTING.rules = ROUTING.rules || [];
+    ROUTING.rules.push({ task: task, action: action, provider: provider, model: model, profile: PROFILE });
+    el('prouRuleTask').value = '';
+    el('prouRuleModel').value = '';
+    renderRules();
+    persistRules();
+  };
+
+  window.prouRemoveRule = function (i) {
+    ROUTING.rules.splice(i, 1);
+    renderRules();
+    persistRules();
+  };
+
+  // Init
+  var provs = (POOL.catalogue || []).map(function (c) { return c.provider; });
+  el('ppProvider').innerHTML = provs.map(function (p) {
+    return '<option value="' + esc(p) + '">' + esc(p) + '</option>';
+  }).join('');
+  el('ppProvider').addEventListener('change', renderModels);
+  renderModels();
+  renderChain();
+  renderRules();
+})();
+</script>
+{% endif %}

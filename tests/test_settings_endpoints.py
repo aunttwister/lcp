@@ -196,18 +196,17 @@ class TestSettingsApi:
 
     def test_routing_status_api(self, engine, mock_config):
         init_settings(engine)
-        _seed_router(enabled=True)
-        try:
-            h = TestHandler(path="/api/routing/status", engine=engine)
-            h.config = mock_config
-            h.do_GET()
-            body = _json_body(h)
-            assert body["enabled"] is True
-            assert body["policy"] == "eager"
-            assert "per_task" in body
-            assert "recent_decisions" in body
-        finally:
-            _seed_router(enabled=False)
+        mock_config.raw["dynamic_routing"] = {
+            "smart_profiles": {"l2": {"mode": "smart_provider"}}
+        }
+        h = TestHandler(path="/api/routing/status", engine=engine)
+        h.config = mock_config
+        h.do_GET()
+        body = _json_body(h)
+        assert body["enabled"] is True
+        assert body["per_profile"]["l2"]["mode"] == "smart_provider"
+        assert "classifier" in body
+        assert "recent_decisions" in body
 
     def test_routing_policy_update(self, engine, mock_config):
         init_settings(engine)
@@ -216,9 +215,6 @@ class TestSettingsApi:
         h.config = mock_config
         h.do_POST()
         assert _status(h) == 200
-        body = _json_body(h)
-        assert body["policy"] == "cost_first"
-        assert body["min_score"] == 0.4
         # Persisted via settings store.
         assert get_settings().get_routing_policy() == "cost_first"
         assert get_settings().get_routing_min_score() == 0.4
@@ -238,8 +234,6 @@ class TestSettingsApi:
         h.config = mock_config
         h.do_POST()
         assert _status(h) == 200
-        body = _json_body(h)
-        assert body["enabled"] is True
         assert get_settings().get_routing_enabled() is True
 
     def test_routing_enabled_disable(self, engine, mock_config):
@@ -307,8 +301,6 @@ class TestSettingsApi:
         h.config = mock_config
         h.do_POST()
         assert _status(h) == 200
-        body = _json_body(h)
-        assert body["rules"] == rules
         assert get_settings().get_routing_rules() == rules
 
     def test_routing_rules_rejects_bad_action(self, engine, mock_config):
@@ -363,18 +355,17 @@ class TestSettingsApi:
 
     def test_routing_status_per_profile(self, engine, mock_config):
         init_settings(engine)
-        get_settings().set_routing_enabled(True, profile="l2")
-        _seed_router(enabled=True)
-        try:
-            h = TestHandler(path="/api/routing/status?profile=l2", engine=engine)
-            h.config = mock_config
-            h.do_GET()
-            body = _json_body(h)
-            assert body["profile"] == "l2"
-            assert body["enabled"] is True
-            assert "rules" in body
-        finally:
-            _seed_router(enabled=False)
+        mock_config.raw["dynamic_routing"] = {
+            "smart_profiles": {"l2": {"mode": "smart_provider"}}
+        }
+        h = TestHandler(path="/api/routing/status?profile=l2", engine=engine)
+        h.config = mock_config
+        h.do_GET()
+        body = _json_body(h)
+        assert body["profile"] == "l2"
+        assert body["enabled"] is True
+        assert body["mode"] == "smart_provider"
+        assert "rules" in body
 
     def test_routing_status_has_per_profile_map(self, engine, mock_config):
         init_settings(engine)

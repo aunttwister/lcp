@@ -96,7 +96,8 @@ re-entered and every session is invalidated.
 
 `http://localhost:8734/admin`, and enter the `LCP_ADMIN_TOKEN` value. There is no username field
 and no default password. `[VERIFIED]` a successful login sets an `lcp_admin` cookie and redirects
-to `/`, after which all eight pages return 200.
+to `/`, after which all six primary pages (`/`, `/traffic`, `/spend`, `/profiles`, `/providers`,
+`/settings`) return 200.
 
 ---
 
@@ -228,8 +229,9 @@ facts rather than inventing:
 - **Secrets** come from the environment/secret store: `LCP_ADMIN_TOKEN`, `LCP_SECRET_KEY`,
   `LCP_EVIDENCE_SIGNING_KEY` if evidence export is used. `LCP_SECRET_KEY` must be stable across
   restarts.
-- **Optional build args:** `WITH_ROUTER=1` (~400 MB, fastembed/ONNX), `WITH_MEMORY=1` (LanceDB),
-  `WITH_BENCH=1` (LiveBench, large). Leave all three `0` unless asked.
+- **Optional build args:** `WITH_MEMORY=1` (LanceDB + fastembed for per-profile semantic memory).
+  Leave `0` unless needed. Smart Routing uses your configured upstream/local provider model and
+  needs no extra image dependencies.
 
 ---
 
@@ -259,9 +261,12 @@ facts rather than inventing:
   online form; `cp` of a live SQLite file can capture a torn write.
 - **Do not run `docker compose down -v`** on a deployment you want to keep — `-v` deletes the
   volumes, which is the entire database.
-- **Upgrading:** `git pull && docker compose -f … up -d --build`. Migrations run on start. Read
-  `CHANGELOG.md` first; a migration that is not backwards-compatible will need the database backed
-  up before the pull.
+- **Upgrading (including pre-042 → 042):** Take an online backup first
+  (`sqlite3 "$LCP_HOST_DATA_DIR/costs.db" ".backup $LCP_HOST_DATA_DIR/costs.db.pre-upgrade.bak"`),
+  then `git pull && docker compose -f … up -d --build`. Migrations run on start. Alembic `042` is
+  one-way (it drops 23 retired benchmark/MDM tables and generalizes `provider_types`), so keep the
+  pre-upgrade backup for rollback. Profiles that used legacy Arena/Intent routing safely default to
+  `static` until you select `Smart Provider` or `Auto Tier` in the UI.
 - **Rebuilding does not require `down`.** `up -d --build` recreates in place; on a deployment that
   is also serving your own inference, `down` is the difference between a few seconds and an outage.
 

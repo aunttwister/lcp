@@ -42,28 +42,23 @@
     <div class="pc-chain" title="{{ c.chain_label }}">{% for step in c.chain_label.split(' → ') %}{% if not loop.first %}<span class="pc-sep">→</span>{% endif %}<span class="pc-step">{{ step }}</span>{% endfor %}</div>{% endif %}
     {% if c.agent %}
     <div class="pc-agent">
-      Agent artefacts: <b class="mono">{{ c.agent }}</b>
-      {% if c.mapping_source == 'suggested' %}<span class="pc-suggest">read from that profile's config &mdash; confirm in Edit</span>{% endif %}
+      Agent: <b class="mono">{{ c.agent }}</b>
+      {% if c.mapping_source == 'suggested' %}<span class="pc-suggest">suggested</span>{% endif %}
     </div>
-    {% else %}
-    <div class="pc-agent pc-agent-none">No agent behind it &mdash; this profile routes for other things.</div>
     {% endif %}
     {% if c.routed_by %}<div class="pc-routed">Also routed here by {% for rb in c.routed_by %}{% if not loop.first %}, {% endif %}<a class="mono" href="/profiles/{{ rb }}">{{ rb }}</a>{% endfor %}</div>{% endif %}
-    {# 30-day cost trend as a braille sparkline. Filled by sec_profiles_script
-       from /api/usage/profile-series; empty until that lands, and explicitly
-       labelled as "no data" rather than left blank. #}
     <pre class="spark spark-braille pc-spark" id="pc-spark-{{ c.name }}"
          aria-label="30-day cost trend for {{ c.name }}"></pre>
     <div class="pc-spark-sum" id="pc-spark-sum-{{ c.name }}"></div>
     <div class="pc-foot">
       <span class="pc-url-wrap">
-        <span class="pc-url mono" title="Gateway URL">/{{ c.name }}/chat/completions</span>
+        <span class="pc-url mono" title="Gateway URL">/{{ c.name }}/v1/chat/completions</span>
         <button class="copy-btn" type="button"
-                data-copy-path="/{{ c.name }}/chat/completions"
+                data-copy-path="/{{ c.name }}/v1/chat/completions"
                 aria-label="Copy gateway URL for {{ c.name }}">Copy</button>
       </span>
       <span class="pc-actions">
-        <button class="btn-sm" onclick="editProfile('{{ c.name }}')">Edit</button>
+        <a class="btn-sm" href="{{ c.href }}">Configure</a>
         <button class="btn-sm btn-danger" onclick="deleteProfile('{{ c.name }}')">Delete</button>
       </span>
     </div>
@@ -73,32 +68,25 @@
 {% else %}<div class="empty">No profiles configured yet.</div>{% endif %}
 
 {% set uncovered_agents = (profile_groups or {}).get('uncovered', []) %}
-{# Hermes profiles no profile claims — and therefore exactly what the create flow
-   offers. `routes_through` is where that profile's traffic goes today; a profile
-   routing through someone else's is the interesting one, and the reason this list
-   is worth showing rather than hiding in a dropdown. #}
+{% if uncovered_agents %}
 <div class="profile-uncovered" id="profileUncovered">
-  <h2 class="pu-title">Hermes profiles without a profile of their own
+  <h2 class="pu-title">Discovered agent profiles without a gateway profile
     <span class="pu-count">{{ uncovered_agents|length }}</span>
   </h2>
-  <p class="pu-hint">Creating a profile starts from one of these, so this is what the create flow offers.</p>
-  {% if uncovered_agents %}
   <ul class="pu-list">
     {% for u in uncovered_agents %}
     <li class="pu-row">
       <span class="pu-name mono">{{ u.name }}</span>
       {% if u.routes_through and u.lane_served %}<span class="pu-route">routes through <b>{{ u.routes_through }}</b></span>
-      {% elif u.routes_through %}<span class="pu-route pu-unserved" title="No profile serves this lane, so the gateway answers this profile's requests with 400 unknown profile in path">routes through <b>{{ u.routes_through }}</b> &mdash; no profile serves it</span>
+      {% elif u.routes_through %}<span class="pu-route pu-unserved">routes through <b>{{ u.routes_through }}</b> (unserved)</span>
       {% else %}<span class="pu-route pu-none">routes nowhere</span>{% endif %}
       <span class="pu-sum" title="{{ u.summary }}">{{ u.summary }}</span>
       <button class="btn-sm" onclick="openAddProfile('{{ u.name }}')">+ Create profile</button>
     </li>
     {% endfor %}
   </ul>
-  {% else %}
-  <div class="empty">Every Hermes profile has a profile of its own.</div>
-  {% endif %}
 </div>
+{% endif %}
 
 <!-- Profile Edit Modal -->
 <div class="modal-overlay dialog-overlay" id="profileEditModal">
@@ -149,21 +137,7 @@
         What this profile is for. When routing is dynamic, the message's intent is weighed against these.
       </div>
     </div>
-    <div style="margin-bottom:0.75rem">
-      <label style="display:block;font-size:0.6875rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:hsl(var(--muted-foreground));margin-bottom:0.25rem">Intent Margin Gate</label>
-      <input id="pemMarginGate" type="number" min="0" max="1" step="0.05" placeholder="0 = off"
-        style="width:6.5rem;padding:0.3rem 0.5rem;background:hsl(var(--background));border:1px solid hsl(var(--card-border));border-radius:var(--radius);color:hsl(var(--foreground));font-size:0.75rem">
-      <div style="font-size:0.625rem;color:hsl(var(--muted-foreground));margin-top:0.125rem">
-        Only matters when routing is dynamic. When the classifier's top two intents score closer together
-        than this, the chain keeps its declared order instead of reordering on a near-tie.
-        <b>0 or blank = off</b>, which is what an unset field means.
-      </div>
-      <div style="font-size:0.625rem;color:hsl(var(--muted-foreground));margin-top:0.125rem">
-        <b>Measured 2026-09-26: do not set this in production as it stands</b> &mdash; 97% of the
-        reorders it blocks are provider swaps for the same model, so it forgoes ~$390/month and
-        ~10.3h of latency on l2. See the profile's Routing tab (PLAN &sect;26).
-      </div>
-    </div>
+    <input id="pemMarginGate" type="hidden" value="">
     <div style="margin-bottom:0.75rem">
       <label style="display:block;font-size:0.6875rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:hsl(var(--muted-foreground));margin-bottom:0.25rem">Access Control</label>
       <label class="toggle" id="pemAuthWrap" title="Require an API key for this profile">

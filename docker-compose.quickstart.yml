@@ -20,9 +20,7 @@ services:
     build:
       context: .
       args:
-        WITH_ROUTER: ${WITH_ROUTER:-0}
         WITH_MEMORY: ${WITH_MEMORY:-0}
-        WITH_BENCH: ${WITH_BENCH:-0}
     # Alternative to building: pin an image instead.
     #   image: ghcr.io/aunttwister/simple-lcp:latest
     #

@@ -202,6 +202,4 @@ def test_a_delete_lives_in_the_dispatch_chain_never_in_the_route_table():
 
     body = src.split("def do_DELETE(self)", 1)[1].split("\n    def ", 1)[0]
     assert "_admin_guard()" in body, "do_DELETE must guard before dispatching"
-    # and the mapping's removal must actually be reachable from that chain
-    assert 'self.path.split("?")[0] == "/api/model-ratings/map"' in body
-    assert body.index("_admin_guard()") < body.index("/api/model-ratings/map")
+    assert body.index("_admin_guard()") < body.index("/api/providers/")

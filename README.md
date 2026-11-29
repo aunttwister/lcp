@@ -41,71 +41,55 @@ Everything in the app is either **that**, or a view over what happened.
 
 | field | meaning |
 |---|---|
-| `pool` | the ordered `(provider, model)` steps this profile may use — the order is the static fallback order |
-| `routing` | `static` (follow the pool order) or `dynamic` (classify the request, then rank the pool) |
-| `intents` | the task labels this profile can be given; the dynamic router scores only these |
+| `chain` | the ordered `(provider, model)` steps this profile may use — the order is the static fallback order |
+| `routing` | 3-mode Smart Routing: `static`, `smart_provider` (cheapest healthy provider), or `auto_tier` (Turn-1 effort classification) |
 | `breaker` | circuit-breaker thresholds applied to this profile's own pool |
 | `permissions` | per-profile tool policy, applied on the request path |
-| `budget` / `alerts` | scoped to provider, profile and API key — on the Alerts page, not on the profile |
+| `budget` / `alerts` | per-profile and global spend caps and webhook alerts |
 | `modules` | optional components enabled for this profile |
 
 ## Pages
 
-The navigation is these eight pages. Every one of them returns 200 for a logged-in admin.
+The navigation is six entity-first pages grouped under **Observe** and **Configure**. Every one of them returns 200 for a logged-in admin.
 
 | page | what it shows |
 |---|---|
-| **Profiles** | the profiles, their provider/model pool, intents and tool policy, the API keys scoped to them |
-| **Routing definitions** | the intent taxonomy and the board decisions the dynamic router ranks against |
-| **Providers** | the providers, their type, credentials and live health |
-| **Activity** | the request / cost / token overview and every log realm |
-| **Conversations** | every captured conversation, with per-turn tokens and cost |
-| **Usage** | spend per provider, live balances, the scrape cache |
-| **Alerts** | alerts and budgets by subject (provider · profile · API key) |
-| **Settings** | estate-level switches |
+| **Overview** (`/`) | request, cost, token and latency summary across profiles |
+| **Traffic** (`/traffic`) | live in-flight streams, conversations, request logs, routing decisions, and evidence export |
+| **Spend & Alerts** (`/spend`) | provider spend, balances, scrape cache, budgets, and alerts |
+| **Profiles** (`/profiles`) | profile directory and per-profile detail (`Chain & Routing`, `Tools & Budget`, `API Keys`) |
+| **Providers** (`/providers`) | upstream endpoints & credentials, live health & failovers, and model capability flags |
+| **Settings** (`/settings`) | global Smart Routing classifier, gateway runtime settings, and conversation titling |
 
-`/models`, `/logs`, `/in-progress` and `/work/*` are legacy URLs kept as redirects so old
-bookmarks land somewhere true.
+Legacy URLs (`/activity`, `/conversations`, `/in-progress`, `/logs`, `/usage`, `/alerts`, `/models`, `/routing-definitions`, `/work/*`) are kept as 302 redirects so old bookmarks land somewhere true. A compact JSON summary is also available at `GET /api/status/bar` for desktop status bars (e.g. Quickshell / Waybar).
 
 ## How a request is handled
 
 ```
-auth -> strip tools -> cache check -> provider chain -> calculate cost -> record
+auth -> strip tools -> cache check -> smart routing -> provider chain -> calculate cost -> record
 ```
 
 ## Routing
 
-Two modes, chosen per profile.
+Three modes, chosen per profile on **Profiles → `<name>` → Chain & Routing**.
 
-- **static** — walk the profile's pool in order, falling back to the next step when a provider
-  fails.
-- **dynamic** — classify the request against the profile's declared intents, score every step of
-  the pool by declared capability, cost bias and circuit-breaker health, then apply the profile's
-  rules.
+- **Static** — walk the profile's chain in exact order, falling back on errors or timeouts.
+- **Smart Provider** — keep the chain's primary model, automatically pick the healthiest/cheapest provider serving it, and apply any deterministic prefer/block rules. Zero extra AI calls.
+- **Auto Tier** — classify request effort (`trivial` · `standard` · `complex`) once on Turn 1 using the global **Routing classifier** configured in **Settings**, cache the tier for the conversation, and route to the model mapped to that tier.
 
-A **margin gate** keeps the outcome deterministic: when the top two intents are too close to
-separate, the router does not reorder and the static order stands. Circuit-breaker state is applied
-throughout — degraded providers are probed, dead ones are skipped.
+Circuit-breaker state and context-window pre-flight checks apply throughout — degraded providers are probed, dead ones are skipped.
 
 ## Model capabilities
 
-Capability scores are **declared data**: `src/api/data/declared_capabilities.json`, seeded into the
-`model_capabilities` table, which is the matrix the router reads. There is no benchmark runner
-inside the app.
+Model flags (`supports_vision`, thinking, and `context_window`) are managed on **Providers → Model Capabilities** (`config.model_limits`) and can be verified on demand with a live vision probe.
 
 ## Optional modules
 
-The default image is lean. Modules install at runtime into `LCP_MODULES_DIR`
-(default `/opt/lcp-modules`), each in its own directory, where they survive container recreation.
+The default image is lean (zero torch/ONNX/DuckDB).
 
 | module | what it adds |
 |---|---|
-| `router` | in-process semantic task classifier (fastembed/ONNX, bge-small-en-v1.5) |
-| `memory` | per-profile semantic memory backend (LanceDB) |
-
-Build args `WITH_ROUTER=1` / `WITH_MEMORY=1` bake a module into the image instead of installing it
-at runtime. Baking `router` adds roughly 400 MB (fastembed + ONNX runtime, no torch); `memory`
-adds LanceDB.
+| `memory` | optional per-profile semantic memory backend (LanceDB), baked via `WITH_MEMORY=1` |
 
 ## Clients
 

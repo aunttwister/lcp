@@ -2,6 +2,8 @@
 
 import pytest
 
+pytest.importorskip("lancedb")
+
 from src.api.memory.lancedb_backend import LanceDBMemoryBackend
 from src.api.memory.base import MemoryError
 

@@ -16,18 +16,17 @@
      href="/activity?tab=logs&amp;view={{ key }}{% if key == 'conversations' and params.profile %}&amp;profile={{ params.profile }}{% endif %}{% if params.per %}&amp;per={{ params.per }}{% endif %}{% if params.sort %}&amp;sort={{ params.sort }}{% endif %}">{{ label }}</a>
 {%- endmacro %}
 
+{% if tab in ('logs', 'requests', 'decisions') %}
 {% if tab == 'logs' %}
 <p class="subtitle">
-  One tab over every log realm: raw <strong>requests</strong> and provider
-  <strong>routing decisions</strong>. Every tab paginates
-  and sorts server-side, newest first.
-  <span class="muted">Conversations live on <a href="/conversations">their own page</a>.</span>
+  Raw <strong>requests</strong> and provider <strong>routing decisions</strong>, paginated and sorted server-side.
 </p>
 
 <div class="logs-tabs">
   {{ tab_link('requests', 'Requests') }}
   {{ tab_link('providers', 'Provider decisions') }}
 </div>
+{% endif %}
 
 {% if view.error %}
   <div class="empty"><strong>Logs unavailable</strong><br><span class="muted">{{ view.error }}</span></div>

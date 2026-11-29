@@ -20,7 +20,7 @@ _env = Environment(loader=FileSystemLoader(str(_templates_dir)), autoescape=True
 _static_dir = _templates_dir / "static"
 _cache_buster = "0"
 if _static_dir.is_dir():
-    _asset_paths = [_static_dir / "dashboard.css", *_static_dir.glob("js/*.js")]
+    _asset_paths = [_static_dir / "dashboard.css", _static_dir / "theme.css", *_static_dir.glob("js/*.js")]
     _mtimes = [p.stat().st_mtime for p in _asset_paths if p.is_file()]
     if _mtimes:
         _cache_buster = str(int(max(_mtimes)))
@@ -230,6 +230,7 @@ def render_page(template_name: str, config, engine=None, **kwargs) -> str:
         "provider_has_keys": provider_has_keys,
         "profile_budgets": {},
         "cache_buster": _cache_buster,
+        "version": __import__("src").__version__,
     }
     # Let caller-supplied kwargs override defaults (e.g. profile-filtered monthly)
     ctx.update(kwargs)

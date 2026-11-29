@@ -220,29 +220,25 @@ def test_page_does_not_dot_access_the_items_key():
     use bracket access, and this pins that so a tidy-up cannot undo it.
     """
     path = os.path.join(os.path.dirname(__file__), "..", "src", "ui", "templates",
-                        "jinja", "pages", "in_progress.html")
+                        "jinja", "sections", "sec_conversations.html")
     src = open(path, encoding="utf-8").read()
     # Strip Jinja comments first: the header explains this trap in prose, and the
     # prose necessarily names the bad form. The guard is about the markup.
     code = re.sub(r"\{#.*?#\}", "", src, flags=re.S)
-    assert 'payload["items"]' in code, "bracket access to items is missing"
+    assert '["items"]' in code, "bracket access to items is missing"
     # Only the Jinja form is a bug. The page's JS reads `p.items` off a
     # JSON-parsed object, where the dot is correct and must stay.
-    assert "payload.items" not in code, (
+    assert "payload.live.items" not in code and "payload.items" not in code, (
         "`payload.items` is the dict METHOD in Jinja, not the key")
 
 
 def test_navbar_links_the_conversations_page():
-    """The nav entry is 'Conversations' at /conversations.
-
-    It was 'In progress' at /in-progress until the history moved in beside the
-    live set; /in-progress still resolves (it redirects), so old links land.
-    """
+    """Traffic at /traffic owns live in-flight & conversation history."""
     path = os.path.join(os.path.dirname(__file__), "..", "src", "ui", "templates",
                         "jinja", "_sidebar.html")
     nav = open(path, encoding="utf-8").read()
-    assert 'href="/conversations"' in nav, "the navbar entry is gone"
-    assert "active_page == 'conversations'" in nav, "the nav entry never highlights"
+    assert 'href="/traffic"' in nav, "the Traffic navbar entry is gone"
+    assert "'traffic'" in nav and "active" in nav, "the Traffic nav entry never highlights"
     assert 'href="/in-progress"' not in nav, "the retired entry is still in the nav"
 
 

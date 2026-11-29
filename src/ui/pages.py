@@ -92,21 +92,28 @@ def _profile_card(config, name, pcfg, budgets, agent="", kind="profile",
             budget_label = "$%.2f/$%.0f (%s%%)" % (pb["current_spend"], pb["amount"], pb["spend_pct"])
         routing = str(pcfg.get("routing") or "")
         intents = list(pcfg.get("intents") or [])
-        # A routing mode is only a *choice* when there is more than one model to
-        # choose between; one step means the dynamic router has nothing to decide.
-        # `routing_on` is the router's own answer for this profile (None when the
-        # router could not be asked) and beats the declared field, because the badge
-        # says what the profile *does*, not what it was asked to do.
-        if len(chain) <= 1:
+        smart_mode = ""
+        try:
+            from ..api.smart_routing import get_profile_smart_config
+            _sc = get_profile_smart_config(config, name)
+            if _sc.get("explicit"):
+                smart_mode = _sc.get("mode", "")
+        except Exception:
+            smart_mode = ""
+        if smart_mode == "auto_tier":
+            routing_effective = "auto tier"
+        elif smart_mode == "smart_provider":
+            routing_effective = "smart provider"
+        elif smart_mode == "static":
+            routing_effective = "static"
+        elif len(chain) <= 1:
             routing_effective = "static"
         elif routing_on is not None:
-            routing_effective = "dynamic" if routing_on else "static"
+            routing_effective = "smart provider" if routing_on else "static"
         elif routing:
             routing_effective = routing
         else:
-            # The router did not say and nothing is declared: no badge. A label here
-            # would be a claim about behaviour that nothing supports.
-            routing_effective = ""
+            routing_effective = "static"
         if kind == "lcp_only":
             kind_label = "profile without an agent"
         else:
@@ -246,22 +253,16 @@ def render_home_page(config, engine=None, headers=None, profile_filter=None,
 
 
 def render_activity_page(config, engine=None, params=None, headers=None) -> str:
-    """Render the Activity page — logs | evidence (CUR-330).
-
-    The overview left this page in CUR-330: it is the homepage now (``/``, see
-    ``render_home_page``). ``?tab=overview`` and the bare page land there via a
-    redirect in the endpoint, and this renderer only ever produces the two log
-    realms. Alerts are deliberately not here (R10).
-    """
-    from .render import render_page
-    params = dict(params or {})
-    tab = _tab(params, ("logs", "evidence"), "logs")
-    ctx = {"active_page": "activity", "tab": tab, "params": params,
-           "crumbs": _crumbs(("Activity", "/activity"),
-                             ({"evidence": "Evidence"}.get(tab, "Logs"), None))}
+    """Legacy Activity renderer — delegates to unified Traffic page."""
+    p = dict(params or {})
+    tab = p.get("tab") or "requests"
     if tab == "logs":
-        ctx["view"] = _logs_view(params)
-    return render_page("pages/activity.html", config, engine, **ctx)
+        view = _logs_view(p)
+        tab = "decisions" if view == "providers" else "requests"
+    elif tab not in ("conversations", "requests", "decisions", "evidence"):
+        tab = "requests"
+    p["tab"] = tab
+    return render_traffic_page(config, engine, p, headers=headers)
 
 
 def render_profiles_page(config, engine=None, params=None) -> str:
@@ -311,36 +312,23 @@ def render_keys_page(config, engine, params=None) -> str:
 
 
 def render_usage_page(config, engine=None, params=None) -> str:
-    """Render the Usage page (M2b) — spend and balances, outside Activity.
-
-    A billing view rather than a log: what each provider cost, what is left on the
-    balances, and the state of the scrape cache behind those numbers. The section is
-    the same partial Activity used as its Usage tab, so ``tab="usage"`` is what the
-    guard inside it matches.
-    """
-    from .render import render_page
-    return render_page("pages/usage.html", config, engine,
-                       active_page="usage", tab="usage",
-                       crumbs=_crumbs(("Usage", None)),
-                       params=dict(params or {}))
+    """Legacy Usage renderer — delegates to Spend & Alerts (?tab=usage)."""
+    p = dict(params or {})
+    p["tab"] = "usage"
+    return render_spend_page(config, engine, p)
 
 
 def render_logs_page(config, engine=None, params=None) -> str:
-    """Legacy /logs — now the Logs tab of Activity (M2).
-
-    ``?view=`` still selects the realm (conversations | requests | providers |
-    decisions), so existing links and bookmarks keep working.
-    """
+    """Legacy /logs renderer — delegates to Traffic (?tab=requests|decisions)."""
     p = dict(params or {})
-    p["tab"] = "logs"
-    return render_activity_page(config, engine, p)
+    view = _logs_view(p)
+    p["tab"] = "decisions" if view == "providers" else "requests"
+    return render_traffic_page(config, engine, p)
 
 
 def render_alerts_page(config, engine=None) -> str:
-    """Render the Alerts page (Jinja2)."""
-    from .render import render_page
-    return render_page("pages/alerts.html", config, engine, active_page="alerts",
-                       crumbs=_crumbs(("Alerts", None)))
+    """Legacy Alerts renderer — delegates to Spend & Alerts (?tab=alerts)."""
+    return render_spend_page(config, engine, {"tab": "alerts"})
 
 
 #: The four Providers panels, in the order the page's tab strip lists them. Each is
@@ -348,30 +336,19 @@ def render_alerts_page(config, engine=None) -> str:
 #: (see ``sections/sec_providers_script.html``) — so the tuple is the page's whole
 #: contract: tab id, label, and the sentence the page uses to say what it answers.
 PROVIDER_PANES = (
-    ("health", "Health", "what can each profile call right now, and where is it broken"),
-    ("config", "Configuration", "what is registered, and what does changing it cost"),
-    ("routing", "Routing", "how a request picks between endpoints that can serve it"),
-    ("capabilities", "Capabilities", "what may each model do — vision, thinking, context"),
+    ("config", "Endpoints", "registered upstream endpoints, credentials, and declared models"),
+    ("health", "Health & Failovers", "live circuit-breaker health matrix and failover log"),
+    ("capabilities", "Model Capabilities", "vision, thinking, and context flags per model"),
 )
 _PROVIDER_PANE_LABEL = {pane: label for pane, label, _ in PROVIDER_PANES}
 _PROVIDER_PANE_NOTE = {pane: note for pane, _, note in PROVIDER_PANES}
 
 
 def render_providers_page(config, engine=None, params=None) -> str:
-    """Render the Providers page — its own page since 2026-11-25 (CUR-358).
-
-    It used to be a tab of Models. Models is gone: the leaderboard it showed is the
-    SAME partial Routing definitions → Arena boards renders (since 2026-11-18), so
-    keeping a second page that rendered it was keeping two doors to one room.
-
-    ``pane`` (from ``?tab=``) selects which of the four panels is emitted *and*
-    which script is shipped, so a refresh on Configuration does not start polling a
-    health matrix that is not on the page. ``?tab=licenses`` and the other retired
-    ids have never existed; anything unknown falls back to Health rather than 404.
-    """
+    """Render the Providers page (?tab=config|health|capabilities)."""
     from .render import render_page
     p = dict(params or {})
-    pane = _tab(p, tuple(name for name, _, _ in PROVIDER_PANES), "health")
+    pane = _tab(p, tuple(name for name, _, _ in PROVIDER_PANES), "config")
     p["tab"] = pane
     return render_page("pages/providers.html", config, engine,
                        active_page="providers",
@@ -380,48 +357,18 @@ def render_providers_page(config, engine=None, params=None) -> str:
                        pane_label=_PROVIDER_PANE_LABEL[pane],
                        pane_note=_PROVIDER_PANE_NOTE[pane],
                        crumbs=_crumbs(("Providers", "/providers"),
-                                      ({"health": "Health"}.get(pane, _PROVIDER_PANE_LABEL[pane]), None)
-                                      if pane != "health" else ("Health", None)),
+                                      (_PROVIDER_PANE_LABEL[pane], None)),
                        params=p)
 
 
 def render_models_page(config, engine=None, params=None) -> str:
-    """REMOVED 2026-11-25 (CUR-358) — kept only so an in-process caller cannot 500.
-
-    The page, its template and its nav entry are gone. An HTTP request for /models
-    is redirected at the route table (``page.models`` → ``/routing-definitions``),
-    so nothing reaches this function from the wire; it exists for the handful of
-    test call sites and any module that still names it, and it points at the page
-    that now owns the content rather than raising AttributeError.
-    """
-    return render_routing_definitions_page(config, engine, {"tab": "boards"})
+    """Legacy /models renderer — delegates to Providers (?tab=capabilities)."""
+    return render_providers_page(config, engine, {"tab": "capabilities"})
 
 
 def render_routing_definitions_page(config, engine=None, params=None) -> str:
-    """Render `Routing definitions` — where routing is defined (design doc §10).
-
-    Three tabs, one per vocabulary: the capability matrix the router reads, the
-    LMArena boards it can route by, and the model IDs that are not tied to a
-    portfolio yet.
-
-    This page exists because the Models page became the leaderboard (2026-11-15) and
-    took the capability editor with it: the editor was reachable NOWHERE in the UI
-    from then until this page was built (found 2026-11-17 while assessing a prod cut).
-    Tab 1 is that editor, lifted verbatim from the page it used to live on.
-
-    ``?tab=matrix`` is the default because the editor is the reason the page exists.
-    """
-    from .render import render_page
-    tab = _tab(dict(params or {}), ("matrix", "boards", "unmapped", "log"), "matrix")
-    label = {"matrix": "Capability matrix",
-             "boards": "Arena boards",
-             "unmapped": "Unmapped",
-             "log": "Classification log"}[tab]
-    return render_page("pages/routingdefs.html", config, engine,
-                       active_page="routingdefs",
-                       tab=tab,
-                       crumbs=_crumbs(("Routing definitions", "/routing-definitions"),
-                                      (label, None)))
+    """Legacy /routing-definitions renderer — delegates to Profiles."""
+    return render_profiles_page(config, engine, params)
 
 
 def _profile_config_payload(config, name, pcfg) -> dict:
@@ -567,63 +514,15 @@ def _profile_routing_view(config, name, status=None) -> dict:
         rules.append({k: (_str(v) if not isinstance(v, (int, float, bool)) else v)
                       for k, v in r.items()})
 
-    # ── Routing type: the chosen tier and the one actually in force ───────────
-    # Added 2026-11-21 with the source switches. Two facts, deliberately separate:
-    #
-    #   route_by           what is SET for this profile (kept even when unusable)
-    #   route_by_effective what the router will actually use, after the source gate
-    #
-    # Before this the template read `routing.route_by`, which nothing ever set — so the
-    # selector showed no current value and the summary chip read "ON · " with nothing
-    # after it. The router has always had the value; the view simply never carried it.
-    #
-    # Read via the raw keys (`routing_route_by:<profile>` then `routing_route_by`) with the
-    # store's own `get`, the same way the routing endpoints read scoped overrides. NOT via
-    # `get_route_by()`: `get_settings()` can hand back a store that does not implement it,
-    # and a missing method would silently become "tier unknown" rather than a value.
-    route_by, route_by_effective, route_by_note = "", "", ""
+    route_by, route_by_effective, route_by_note = "static", "static", ""
     tiers: list = []
     try:
-        from ..api.cost_cache import get_settings
-        from ..api.routing_sources import effective_tier, gating_sources, tier_availability
-
-        chosen = ""
-        st = get_settings()
-        if st is not None:
-            for key in (f"routing_route_by:{name}", "routing_route_by"):
-                raw = None
-                try:
-                    raw = st.get(key, None)
-                except Exception:  # noqa: BLE001
-                    raw = None
-                if raw:
-                    norm = None
-                    try:
-                        norm = st.normalize_route_by(raw)
-                    except Exception:  # noqa: BLE001
-                        norm = None
-                    chosen = norm or str(raw)
-                    break
-        off = gating_sources(config)
-        eff, why = effective_tier(chosen or "intent", off)
-        route_by = chosen or "intent"
-        route_by_effective = eff
-        route_by_note = why
-        avail = tier_availability(off)
-        for t, needs in (("static", None), ("intent", "livebench"), ("arena", "lmarena")):
-            tiers.append({
-                "name": t,
-                "needs": needs or "",
-                "available": avail[t]["available"],
-                "reason": avail[t]["reason"],
-                "selected": t == route_by,
-            })
-    except Exception as e:  # noqa: BLE001 — the tab must render, not 500
-        # Logged, not swallowed: an empty tier list looks identical to "no sources", and
-        # that is exactly the kind of silent degradation that hides a real bug.
-        import logging as _logging
-        _logging.getLogger(__name__).warning("route-by tiers unavailable: %r", e)
-        tiers = []
+        from ..api.smart_routing import get_profile_smart_config
+        sc = get_profile_smart_config(config, name)
+        route_by = sc.get("mode", "static")
+        route_by_effective = route_by
+    except Exception:  # noqa: BLE001
+        pass
 
     out.update({
         "available": True,
@@ -717,7 +616,10 @@ def render_profile_detail_page(config, engine=None, name=None, params=None) -> s
     from ..api import profile_data
 
     params = dict(params or {})
-    tab = _tab(params, ("routing", "models", "keys"), "routing")
+    raw_tab = str(params.get("tab") or params.get("view") or "chain").strip().lower()
+    if raw_tab in ("routing", "models"):
+        raw_tab = "chain"
+    tab = raw_tab if raw_tab in ("chain", "policy", "keys") else "chain"
     wanted = (name or "").strip()
     profiles = config.profiles if (config is not None and hasattr(config, "profiles")) else {}
     try:
@@ -780,17 +682,11 @@ def render_profile_detail_page(config, engine=None, name=None, params=None) -> s
         # profile it is. An agent-only directory is the one that is not.
         profile["configured"] = kind in ("profile", "lcp_only")
 
-    # Routing first: the router is what this app is, and keys/models are its
-    # inputs, so they follow the decision they feed.
-    labels = (("routing", "Dynamic routing"), ("models", "Static routing"), ("keys", "API Keys"))
-    # Counts come from what the page already carries: the intents that route this
-    # profile and the steps in its chain. A pill saying how much is configured
-    # turns the strip into an overview rather than three words. Keys are fetched
-    # by the tab itself, so that one carries no count.
+    labels = (("chain", "Chain & Routing"), ("policy", "Tools & Budget"), ("keys", "API Keys"))
     _cfg = (_profile_config_payload(config, wanted, profiles.get(wanted))
             if wanted in profiles else {})
-    _counts = {"routing": len(_cfg.get("intents") or []) or None,
-               "models": _cfg.get("chain_steps") or None,
+    _counts = {"chain": _cfg.get("chain_steps") or None,
+               "policy": len(_cfg.get("forbidden_tools") or []) or None,
                "keys": None}
     tabs = [{"id": tid, "label": lbl, "count": _counts[tid], "active": tid == tab,
              "href": "/profiles/%s?tab=%s" % (wanted, tid)} for tid, lbl in labels]
@@ -799,12 +695,6 @@ def render_profile_detail_page(config, engine=None, name=None, params=None) -> s
     ctx = {"active_page": "profiles", "tab": tab if exists else "missing",
            "params": params, "profile": profile, "tabs": tabs, "tab_label": tab_label,
            "key_scope": lane or wanted,
-           # M2d: the profile's own configuration travels with the page. Every tab
-           # gets it in the initial payload, so nothing has to re-fetch what the
-           # server already knows at render time — and a tab that edits it (Routing,
-           # Models) starts from the declared values rather than from a guess.
-           # Only a gateway profile has this: an agent profile directory is not a
-           # routing entry, so its payload is empty by design.
            "profile_config": _cfg,
            "crumbs": (_crumbs(("Profiles", "/profiles"),
                               (wanted, "/profiles/" + wanted), (tab_label, None))
@@ -812,21 +702,26 @@ def render_profile_detail_page(config, engine=None, name=None, params=None) -> s
     if not exists:
         return render_page("pages/profile_detail.html", config, engine, **ctx)
 
-    if tab == "routing":
+    if tab == "chain":
+        from ..api import smart_routing as _sr
         ctx["routing"] = (_profile_routing_view(config, wanted, status=routing_status_data)
                           if wanted in profiles
                           else {"available": False, "profile": wanted, "rules": [],
-                                "reason": "this is an agent profile, not a gateway "
-                                          "profile, so it has no routing settings of "
-                                          "its own"})
-    elif tab == "models":
+                                "reason": "this is an agent profile, not a gateway profile"})
         ctx["pool"] = (_profile_pool_view(config, wanted, routing_on=routing_on)
                        if wanted in profiles
                        else {"chain": [], "catalogue": [], "providers": [],
                              "model_count": 0})
-    # The API Keys tab fetches /api/keys itself and filters rows against
-    # `key_scope` — the section is the same interactive one the global keys page
-    # used, so create/show/revoke keep working per profile.
+        _pool_models = []
+        for _s in (ctx["pool"].get("chain") or []):
+            _m = _s.get("model")
+            if _m and _m not in _pool_models:
+                _pool_models.append(_m)
+        ctx["smart"] = {
+            "profile": _sr.get_profile_smart_config(config, wanted),
+            "classifier": _sr.get_classifier_config(config),
+            "pool_models": _pool_models,
+        }
     return render_page("pages/profile_detail.html", config, engine, **ctx)
 
 
@@ -880,20 +775,10 @@ def in_progress_payload(engine=None) -> dict:
 
 
 def render_in_progress_page(config, engine=None, params=None) -> str:
-    """The In-progress page — started-but-unfinished requests, live.
-
-    Superseded by /conversations, which keeps this live table at the top and adds
-    the history below it. The route stays and redirects, so a bookmark still lands.
-    """
-    import json as _json
-    from .render import render_page
-    payload = in_progress_payload(engine)
-    return render_page("pages/in_progress.html", config, engine,
-                       active_page="in_progress",
-                       tab="in_progress",
-                       params=params or {},
-                       payload=payload,
-                       payload_json=_json.dumps(payload))
+    """Legacy /in-progress renderer — delegates to Traffic (?tab=conversations)."""
+    p = dict(params or {})
+    p["tab"] = "conversations"
+    return render_traffic_page(config, engine, p)
 
 
 # ── Conversations — what LCP is doing now, and what it has done ───────────────
@@ -921,16 +806,10 @@ def conversations_payload(config=None, engine=None, params=None) -> dict:
 
 
 def render_conversations_page(config, engine=None, params=None) -> str:
-    """Server-rendered Conversations page: live at the top, history below."""
-    import json as _json
-    from .render import render_page
-    payload = conversations_payload(config, engine, params)
-    return render_page("pages/conversations.html", config, engine,
-                       active_page="conversations",
-                       tab="conversations",
-                       params=params or {},
-                       payload=payload,
-                       payload_json=_json.dumps(payload))
+    """Legacy Conversations renderer — delegates to Traffic (?tab=conversations)."""
+    p = dict(params or {})
+    p["tab"] = "conversations"
+    return render_traffic_page(config, engine, p)
 
 
 # ── Settings — the gateway switches that are not per-provider ────────────────
@@ -983,75 +862,7 @@ def settings_payload(config=None) -> dict:
         except (TypeError, ValueError):
             return default
 
-    # ── Routing sources (operator, 2026-11-21) ────────────────────────────────
-    # "Just keep livebench and lmarena and have it configurable which one to turn on in
-    #  global settings and then if both enabled have them chooseable in the profile."
-    #
-    # Rendered server-side like the titling switch, and saved through the EXISTING
-    # `POST /api/model-intel/settings` — that endpoint already owns
-    # `sources.<name>.accepted`, which is the same switch the poller reads, so polling and
-    # the routing tiers cannot disagree about whether a source is on.
-    on = None
-    tiers: dict = {}
-    try:
-        from ..api.routing_sources import (
-            SOURCE_LIVEBENCH, SOURCE_LMARENA, TIER_LABEL, TIER_REQUIRES,
-            enabled_sources, gating_sources, read_states, tier_availability,
-        )
-        section_mi = None
-        try:
-            raw_mi = getattr(config, "model_intel", None)
-            if isinstance(raw_mi, dict):
-                section_mi = raw_mi
-        except Exception:  # noqa: BLE001
-            section_mi = None
-        # `on` drives the toggles; `off` drives the tiers. They are different questions:
-        # the toggle shows what is switched on, while only an EXPLICIT off disables a tier
-        # (a source nobody has ever switched on must not disable anything).
-        on = enabled_sources(config)
-        off = gating_sources(config)
-        tiers = tier_availability(off)
-        # `state` is THREE-valued and the page must say which it is. Verified on prod
-        # 2026-11-22: LMArena rendered as a plain "off" while the arena tier read
-        # "available" — it had never been configured (no gate) — and pressing Save would
-        # have flipped it to explicitly OFF, disabling a tier nobody asked to disable. A
-        # two-valued control cannot express three states, so the third is labelled and the
-        # save sends only what the operator actually changed.
-        states = read_states(config) or {}
-        # `on is None` = the switches could not be read. Then the answers are genuinely
-        # unknown, so the page says so rather than claiming every source is off (which
-        # would read as a decision the operator never made).
-        if on is None:
-            sources = {}
-        else:
-            def _state(name, label, feeds, tier):
-                st = states.get(name)
-                return {
-                    "on": name in on,
-                    "state": "unset" if st is None else ("on" if st else "off"),
-                    "label": label,
-                    "feeds": feeds,
-                    "tier": tier,
-                }
-
-            sources = {
-                SOURCE_LIVEBENCH: _state(
-                    SOURCE_LIVEBENCH, "LiveBench",
-                    "the capability matrix (six of the eight routing axes)", "intent"),
-                SOURCE_LMARENA: _state(
-                    SOURCE_LMARENA, "LMArena",
-                    "the Arena boards and the board leaderboard", "arena"),
-            }
-        tier_rows = [
-            {"name": t, "needs": TIER_REQUIRES[t], "label": TIER_LABEL[t],
-             "available": tiers[t]["available"], "reason": tiers[t]["reason"]}
-            for t in ("static", "intent", "arena")
-        ]
-    except Exception:  # noqa: BLE001 — the page must render, not 500
-        sources = {}
-        tier_rows = []
-        on, tiers = None, {}
-
+    from ..api import smart_routing as _sr
     return {
         "titling": {
             "enabled": bool(section.get("enabled", True)),
@@ -1064,14 +875,62 @@ def settings_payload(config=None) -> dict:
         },
         "models": models,
         "models_json": _json.dumps(models),
-        "sources": sources,
-        "sources_enabled": sorted(on or []),
-        "tier_rows": tier_rows,
+        "smart_classifier": _sr.get_classifier_config(config),
+        "classifier_models": _sr.available_classifier_models(config),
     }
 
 
+def render_traffic_page(config, engine=None, params=None, headers=None) -> str:
+    """Unified Traffic page (?tab=conversations|requests|decisions|evidence)."""
+    import json as _json
+    from .render import render_page
+    params = dict(params or {})
+    tab = _tab(params, ("conversations", "requests", "decisions", "evidence"), "conversations")
+    labels = {
+        "conversations": "Live & Conversations",
+        "requests": "Requests",
+        "decisions": "Routing log",
+        "evidence": "Audit & Evidence",
+    }
+    ctx = {
+        "active_page": "traffic",
+        "tab": tab,
+        "tab_label": labels[tab],
+        "params": params,
+        "conv_base_url": "/traffic",
+        "crumbs": _crumbs(("Traffic", "/traffic"), (labels[tab], None)),
+    }
+    if tab == "conversations":
+        payload = conversations_payload(config, engine, params)
+        ctx["payload"] = payload
+        ctx["payload_json"] = _json.dumps(payload)
+    elif tab == "requests":
+        ctx["view"] = {"tab": "requests"}
+    elif tab == "decisions":
+        ctx["view"] = {"tab": "providers"}
+    return render_page("pages/traffic.html", config, engine, **ctx)
+
+
+def render_spend_page(config, engine=None, params=None) -> str:
+    """Unified Spend & Alerts page (?tab=usage|budgets|alerts)."""
+    from .render import render_page
+    params = dict(params or {})
+    tab = _tab(params, ("usage", "budgets", "alerts"), "usage")
+    labels = {
+        "usage": "Usage & Balances",
+        "budgets": "Budgets",
+        "alerts": "Alerts & Thresholds",
+    }
+    return render_page("pages/spend.html", config, engine,
+                       active_page="spend",
+                       tab=tab,
+                       tab_label=labels[tab],
+                       params=params,
+                       crumbs=_crumbs(("Spend & Alerts", "/spend"), (labels[tab], None)))
+
+
 def render_settings_page(config, engine=None, params=None) -> str:
-    """Server-rendered Settings page (CUR-329): titling toggle + model picker."""
+    """Server-rendered Settings page: relay limits, conversation titling, cache TTL."""
     import json as _json
     from .render import render_page
     payload = settings_payload(config)
@@ -1079,5 +938,6 @@ def render_settings_page(config, engine=None, params=None) -> str:
                        active_page="settings",
                        tab="settings",
                        params=params or {},
+                       crumbs=_crumbs(("Settings", None)),
                        payload=payload,
                        payload_json=_json.dumps(payload))

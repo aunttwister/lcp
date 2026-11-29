@@ -58,7 +58,6 @@ from .endpoints import (
     AlertEndpoints,
     BudgetEndpoints,
     PluginEndpoints,
-    ModelIntelEndpoints,
     UsageEndpoints,
     DashboardEndpoints,
     SettingsEndpoints,
@@ -66,8 +65,6 @@ from .endpoints import (
     WorkEndpoints,
     EvidenceEndpoints,
 )
-
-from .model_ratings_endpoints import ModelRatingsEndpoints
 
 from .router import (
     RouteTable,
@@ -186,8 +183,6 @@ class LCPHandler(
     AlertEndpoints,
     BudgetEndpoints,
     PluginEndpoints,
-    ModelIntelEndpoints,
-    ModelRatingsEndpoints,
     UsageEndpoints,
     DashboardEndpoints,
     SettingsEndpoints,
@@ -299,6 +294,7 @@ class LCPHandler(
             ".html": "text/html",
             ".svg": "image/svg+xml",
             ".png": "image/png",
+            ".woff2": "font/woff2",
         }.get(file_path.suffix, "application/octet-stream")
 
         if not file_path.is_file():
@@ -1117,15 +1113,6 @@ class LCPHandler(
         elif self.path.startswith("/api/budgets/") and len(self.path.split("/")) == 4:
             budget_id = self.path.split("/")[3]
             self._serve_budget_delete(budget_id)
-        elif self.path.startswith("/api/models/registry/") and len(self.path.split("/")) == 5:
-            logical = self.path.split("/")[4]
-            self._serve_registry_delete_api(logical)
-        elif self.path.split("?")[0] == "/api/model-ratings/map":
-            # DELETE /api/model-ratings/map?taxonomy=&board= — remove one mapping.
-            # do_DELETE is a hand-written chain (not the routed table like do_GET /
-            # do_POST), so a new DELETE route has to be added HERE as well; the
-            # route-table entry alone dispatched to this 404.
-            self._serve_model_ratings_map_api()
         else:
             self._send_json({"error": "not found"}, 404)
 
@@ -1250,9 +1237,13 @@ def _build_routes() -> RouteTable:
     _mp = LCPHandler._models_paths
 
     # ── pages ──
-    # M2: five control-plane entries. The old page routes stay and REDIRECT to
-    # the page that now owns their content, so existing links and bookmarks keep
-    # working. Work is a module with its own four entries.
+    # 6-item entity-first control plane: Overview (/), Traffic (/traffic),
+    # Spend & Alerts (/spend), Profiles (/profiles), Providers (/providers),
+    # Settings (/settings). Legacy URLs redirect cleanly.
+    t.get("page.traffic", exact("/traffic"),
+          lambda h, p: h._serve_traffic_page())
+    t.get("page.spend", exact("/spend"),
+          lambda h, p: h._serve_spend_page())
     t.get("page.activity", exact("/activity"),
           lambda h, p: h._serve_activity_page())
     # What the gateway is working on NOW, and everything it has done. Exact match,
@@ -1382,63 +1373,15 @@ def _build_routes() -> RouteTable:
     t.get("api.evidence.download", exact("/api/evidence/download"),
           lambda h, p: h._serve_evidence_download())
 
-    # ── settings / routing ──
+    # ── settings / routing / status bar ──
+    t.get("api.status.bar", exact("/api/status/bar"),
+          lambda h, p: h._serve_status_bar())
     t.get("api.settings", exact("/api/settings"),
           lambda h, p: h._serve_settings_api())
     t.get("api.settings.relay", exact("/api/settings/relay"),
           lambda h, p: h._serve_relay_settings_api())
     t.get("api.routing.status", exact("/api/routing/status"),
           lambda h, p: h._serve_routing_status_api())
-    # Model-intel freshness polls (CUR model-intel redesign P1): audit is a
-    # read, run-now and the per-endpoint opt-in toggle are writes. Polling is
-    # OFF per endpoint until the user toggles it on.
-    t.get("api.model_intel.polls", exact("/api/model-intel/polls"),
-          lambda h, p: h._serve_model_intel_polls_api())
-    t.post("api.model_intel.poll", exact("/api/model-intel/poll"),
-           lambda h, p: h._serve_model_intel_poll_run_api())
-    t.post("api.model_intel.endpoint.toggle",
-           exact("/api/model-intel/endpoints/toggle"),
-           lambda h, p: h._serve_model_intel_endpoint_toggle_api())
-    t.get("api.model_intel.settings", exact("/api/model-intel/settings"),
-          lambda h, p: h._serve_model_intel_settings_api())
-    t.post("api.model_intel.settings", exact("/api/model-intel/settings"),
-           lambda h, p: h._serve_model_intel_settings_api())
-    t.post("api.model_intel.identity.accept",
-           exact("/api/model-intel/identity/accept"),
-           lambda h, p: h._serve_model_intel_identity_api())
-    t.post("api.model_intel.identity.reject",
-           exact("/api/model-intel/identity/reject"),
-           lambda h, p: h._serve_model_intel_identity_api())
-    # Model ratings / leaderboard: position (Elo or net improvement) in its own
-    # store. Reads are the leaderboard + tabs; poll stages a diff, update accepts
-    # the ticked rows, clear discards them. None of it touches model_capabilities,
-    # so grading and routing are unchanged by a refresh.
-    t.get("api.model_ratings.leaderboard", exact("/api/model-ratings/leaderboard"),
-          lambda h, p: h._serve_model_ratings_leaderboard_api())
-    t.get("api.model_ratings.taxonomies", exact("/api/model-ratings/taxonomies"),
-          lambda h, p: h._serve_model_ratings_taxonomies_api())
-    t.get("api.model_ratings.staged", exact("/api/model-ratings/staged"),
-          lambda h, p: h._serve_model_ratings_staged_api())
-    t.post("api.model_ratings.poll", exact("/api/model-ratings/poll"),
-           lambda h, p: h._serve_model_ratings_poll_api())
-    t.post("api.model_ratings.update", exact("/api/model-ratings/update"),
-           lambda h, p: h._serve_model_ratings_update_api())
-    t.post("api.model_ratings.clear", exact("/api/model-ratings/clear"),
-           lambda h, p: h._serve_model_ratings_clear_api())
-    t.get("api.model_ratings.taxonomy", exact("/api/model-ratings/taxonomy"),
-          lambda h, p: h._serve_model_ratings_taxonomy_api())
-    t.post("api.model_ratings.taxonomy", exact("/api/model-ratings/taxonomy"),
-           lambda h, p: h._serve_model_ratings_taxonomy_api())
-    # The mapping: which LMArena board feeds which of the operator's taxonomies.
-    # `catalogue` is every board the last poll stored (mapped + unmapped); `map`
-    # adds/removes one pair and republishes that taxonomy from the stored rows, so a
-    # new mapping shows a table without another upstream fetch.
-    t.get("api.model_ratings.catalogue", exact("/api/model-ratings/catalogue"),
-          lambda h, p: h._serve_model_ratings_catalogue_api())
-    t.get("api.model_ratings.map", exact("/api/model-ratings/map"),
-          lambda h, p: h._serve_model_ratings_map_api())
-    t.post("api.model_ratings.map", exact("/api/model-ratings/map"),
-           lambda h, p: h._serve_model_ratings_map_api())
     # ── Work layer ──
     # The cron and sources APIs are gone (2026-10-25): their only caller was the
     # Cron and Config tabs, both decommissioned. The host-side collector reads and
@@ -1532,15 +1475,8 @@ def _build_routes() -> RouteTable:
           lambda h, p: h._serve_plugin_workspace_id_get(h._path_part(h.path, 4)))
 
     # ── models ──
-    t.get("api.models.capability", exact("/api/models/capability"),
-          lambda h, p: h._serve_capability_api())
-    t.get("api.models.unbound", exact("/api/models/unbound"),
-          lambda h, p: h._serve_models_unbound_api())
-    t.get("api.models.registry", exact("/api/models/registry"),
-          lambda h, p: h._serve_registry_api())
     # The capability flags the vision gate reads (supports_vision / thinking /
-    # context window) — one row per model_limits entry. Replaces the invisible
-    # DB-only surface that let CUR-144 hide.
+    # context window) — one row per model_limits entry.
     t.get("api.models.limits", exact("/api/models/limits"),
           lambda h, p: h._serve_model_limits_api())
 
@@ -1608,24 +1544,18 @@ def _build_routes() -> RouteTable:
            lambda h, p: h._serve_routing_policy_api())
     t.post("api.routing.rules", exact("/api/routing/rules"),
            lambda h, p: h._serve_routing_rules_api())
-    t.get("api.intent_model.config", prefix("/api/intent_model"),
-          lambda h, p: h._serve_intent_model_api())
-    t.post("api.intent_model.config", exact("/api/intent_model"),
-           lambda h, p: h._serve_intent_model_api())
+    t.get("api.routing.smart", exact("/api/routing/smart"),
+          lambda h, p: h._serve_smart_routing_get_api())
+    t.post("api.routing.smart.classifier", exact("/api/routing/smart/classifier"),
+           lambda h, p: h._serve_smart_routing_classifier_api())
+    t.post("api.routing.smart.test", exact("/api/routing/smart/test"),
+           lambda h, p: h._serve_smart_routing_test_api())
+    t.post("api.routing.smart.profile", exact("/api/routing/smart/profile"),
+           lambda h, p: h._serve_smart_routing_profile_api())
 
     t.post("api.circuit-breaker.reset", prefix("/api/circuit-breaker/reset"),
            lambda h, p: h._serve_circuit_breaker_reset())
 
-    t.post("api.models.registry", exact("/api/models/registry"),
-           lambda h, p: h._serve_registry_upsert_api())
-    t.get("api.models.capability.template", exact("/api/models/capability/template"),
-          lambda h, p: h._serve_capability_template_api())
-    t.post("api.models.capability.import", exact("/api/models/capability/import"),
-           lambda h, p: h._serve_capability_import_api())
-    t.post("api.models.capability.manual", exact("/api/models/capability/manual"),
-           lambda h, p: h._serve_capability_manual_api())
-    t.post("api.models.capability.seed", exact("/api/models/capability/seed"),
-           lambda h, p: h._serve_capability_seed_api())
     # Idempotent write of one model's capability flags (no restart needed — the
     # change lands in the live Config the gate reads).
     t.post("api.models.limits", exact("/api/models/limits"),

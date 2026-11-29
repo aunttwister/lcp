@@ -3,14 +3,9 @@
     (activity) inside a tab guard for the tab 'usage'. -#}
 
 {% if tab == 'usage' %}
-<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:1rem;flex-wrap:wrap">
-  <div>
-    <p class="subtitle">Per-provider cost breakdowns, balance, and trends</p>
-  </div>
-  <div style="display:flex;align-items:center;gap:0.5rem">
-    <span class="muted" style="font-size:0.7rem" id="usageCacheStatus"></span>
-    <button class="btn btn-outline btn-sm" onclick="usageCacheRefresh()" title="Re-scrape provider cache in the background">↻ Refresh now</button>
-  </div>
+<div style="display:flex;justify-content:flex-end;align-items:center;gap:0.5rem;margin-bottom:0.75rem">
+  <span class="muted" style="font-size:0.74rem" id="usageCacheStatus"></span>
+  <button class="btn btn-outline btn-sm" onclick="usageCacheRefresh()" title="Re-scrape provider cache in the background">↻ Refresh now</button>
 </div>
 
 <div class="tab-bar" id="providerTabs"></div>
@@ -70,7 +65,7 @@
 
 <p style="margin-top:2rem;font-size:0.75rem;color:hsl(var(--muted-foreground))">
   <a href="/health">/health</a> · <a href="/metrics">/metrics</a> · <a href="/export">/export</a>
-  · <a href="/providers">Providers</a> · <a href="/activity">Activity</a>
+  · <a href="/providers">Providers</a> · <a href="/traffic">Traffic</a>
 </p>
 <p style="font-size:0.7rem;color:hsl(var(--muted-foreground))">Generated <span id="genTime"></span> · Refresh to update</p>
 {% endif %}

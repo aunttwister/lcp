@@ -1,0 +1,73 @@
+{% if tab == 'budgets' %}
+<div class="sc-card" style="margin-bottom:1.25rem">
+  <div class="sc-card-head">
+    <h3 class="sc-card-title">Create spend budget</h3>
+    <span class="sc-pill accent">Pre-flight enforced</span>
+  </div>
+  <p class="sc-help">
+    Cap spend for a specific profile or across the entire gateway. Choose <b>Log &amp; Alert</b> to notify on threshold crossings, or <b>Block (429)</b> for a hard stop.
+  </p>
+  <div class="sc-form-grid">
+    <div class="sc-field">
+      <label for="bgtName">Budget name</label>
+      <input id="bgtName" type="text" placeholder="e.g. Monthly Coder Cap">
+    </div>
+    <div class="sc-field">
+      <label for="bgtProfile">Scope (profile)</label>
+      <select id="bgtProfile">
+        <option value="">All profiles (global)</option>
+        {% for p in profiles %}
+        <option value="{{ p }}">{{ p }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="sc-field">
+      <label for="bgtAmount">Cap (USD)</label>
+      <input id="bgtAmount" type="number" min="0.01" step="0.50" placeholder="50.00">
+    </div>
+    <div class="sc-field">
+      <label for="bgtPeriod">Period</label>
+      <select id="bgtPeriod">
+        <option value="monthly">Monthly</option>
+        <option value="total">Total (lifetime)</option>
+      </select>
+    </div>
+    <div class="sc-field">
+      <label for="bgtAction">On breach</label>
+      <select id="bgtAction">
+        <option value="log">Log &amp; Alert</option>
+        <option value="block">Block (HTTP 429)</option>
+      </select>
+    </div>
+    <div class="sc-field">
+      <label for="bgtThresholds">Alert thresholds (%)</label>
+      <input id="bgtThresholds" type="text" value="50,80,90" placeholder="50,80,90">
+    </div>
+  </div>
+  <div class="sc-form-row">
+    <button type="button" class="btn btn-primary btn-sm" id="bgtCreateBtn" onclick="createBudgetRow()">+ Create budget</button>
+    <span class="muted" id="bgtMsg" style="font-size:0.78rem" role="status" aria-live="polite"></span>
+  </div>
+</div>
+
+<div class="table-wrap">
+  <table>
+    <caption class="sr-only">Configured spend budgets across profiles and keys.</caption>
+    <thead>
+      <tr>
+        <th scope="col">Budget</th>
+        <th scope="col">Scope</th>
+        <th scope="col">Period</th>
+        <th scope="col">Utilization</th>
+        <th scope="col" class="num">Spend / Cap</th>
+        <th scope="col">Action</th>
+        <th scope="col">Status</th>
+        <th scope="col"><span class="sr-only">Actions</span></th>
+      </tr>
+    </thead>
+    <tbody id="budgetsTableBody">
+      <tr><td colspan="8" class="empty">Loading budgets…</td></tr>
+    </tbody>
+  </table>
+</div>
+{% endif %}

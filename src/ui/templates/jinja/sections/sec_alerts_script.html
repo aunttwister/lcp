@@ -1,0 +1,277 @@
+{% if tab == 'alerts' %}
+<script>
+var currentSeverity = 'all';
+var currentStatus = 'all';
+var currentRule = 'all';
+var allAlerts = [];
+
+function setSeverity(v, el) {
+  currentSeverity = v;
+  document.querySelectorAll('[data-severity]').forEach(b => b.classList.remove('active'));
+  el.classList.add('active');
+  renderAlerts();
+}
+function setStatus(v, el) {
+  currentStatus = v;
+  document.querySelectorAll('[data-status]').forEach(b => b.classList.remove('active'));
+  el.classList.add('active');
+  renderAlerts();
+}
+function setRule(v, el) {
+  currentRule = v;
+  document.querySelectorAll('[data-rule]').forEach(b => b.classList.remove('active'));
+  el.classList.add('active');
+  renderAlerts();
+}
+
+function loadAlerts() {
+  api('GET', '/api/alerts?limit=200').then(function(d) {
+    allAlerts = d.alerts || [];
+    var rb = document.getElementById('refreshBtn');
+    if (rb) rb.title = 'Last refreshed ' + new Date().toISOString().slice(11,19) + ' UTC';
+    var active = allAlerts.filter(function(a) { return a.status === 'firing'; }).length;
+    var badge = document.getElementById('activeBadge');
+    badge.textContent = active;
+    badge.title = active + ' alert' + (active === 1 ? '' : 's') + ' currently firing';
+    badge.classList.toggle('show', active > 0);
+    // A visible count line: the screen-reader announcement existed, the eye
+    // had nothing.
+    var count = document.getElementById('alertCount');
+    if (count) {
+      count.textContent = filteredCount(allAlerts) + ' of ' + allAlerts.length + ' alerts shown';
+    }
+    renderAlerts();
+  });
+}
+function filteredCount(all) {
+  var f = all;
+  if (currentSeverity !== 'all') f = f.filter(function(a) { return a.severity === currentSeverity; });
+  if (currentStatus !== 'all') f = f.filter(function(a) { return a.status === currentStatus; });
+  if (currentRule !== 'all') f = f.filter(function(a) { return a.rule === currentRule; });
+  return f.length;
+}
+
+function renderAlerts() {
+  var filtered = allAlerts;
+  if (currentSeverity !== 'all') filtered = filtered.filter(function(a) { return a.severity === currentSeverity; });
+  if (currentStatus !== 'all') filtered = filtered.filter(function(a) { return a.status === currentStatus; });
+  if (currentRule !== 'all') filtered = filtered.filter(function(a) { return a.rule === currentRule; });
+
+  var body = document.getElementById('alertBody');
+  if (window.LCPUI) LCPUI.busy(body, false);
+  if (filtered.length === 0) {
+    var span = allAlerts.length === 0 ? 7 : 7;
+    body.innerHTML = '<tr><td colspan="' + span + '" class="empty-state"><h3>No alerts found</h3><p>Alerts will appear here when triggered by config changes, provider failures, or budget thresholds.</p><p>Nothing matches the current filters — set Severity and Status back to All to widen the view.</p></td></tr>';
+    if (window.LCPUI) LCPUI.announce('No alerts found');
+    return;
+  }
+  if (window.LCPUI) LCPUI.announce(filtered.length + ' alerts shown');
+  var count = document.getElementById('alertCount');
+  if (count) count.textContent = filtered.length + ' of ' + allAlerts.length + ' alerts shown';
+
+  body.innerHTML = filtered.map(function(a) {
+    var sevClass = 'badge-' + a.severity;
+    var statusClass = a.status === 'firing' ? 'badge-firing' : 'badge-resolved';
+    // "unacked" says the state; a bare dash read as missing data next to the
+    // Ack button in the neighbouring column.
+    var ack = a.acknowledged ? '✓ ' + (a.acknowledged_at ? a.acknowledged_at.slice(0,16).replace('T',' ') : '') : '<span class="muted">unacked</span>';
+    var ackDisabled = a.acknowledged ? 'disabled' : '';
+    return '<tr onclick="toggleDetail(\'' + a.dedup_key + '\')">' +
+      '<td class="mono">' + (a.timestamp || '').slice(0,16).replace('T',' ') + '</td>' +
+      '<td><span class="badge-sev ' + sevClass + '">' + a.severity + '</span></td>' +
+      '<td class="alert-rule" title="' + escapeHtml(a.rule) + '">' + escapeHtml(a.rule) + '</td>' +
+      '<td>' + escapeHtml(a.title) + '</td>' +
+      '<td><span class="badge-sev ' + statusClass + '">' + a.status + '</span></td>' +
+      '<td>' + ack + '</td>' +
+      '<td><button class="ack-btn" ' + ackDisabled + ' onclick="event.stopPropagation();ackAlert(\'' + a.dedup_key + '\')">' + (a.acknowledged ? 'Ack\'d' : 'Ack') + '</button></td>' +
+      '</tr>' +
+      '<tr id="detail-' + a.dedup_key + '" class="alert-detail-row"><td colspan="7"><div class="alert-detail" id="detail-content-' + a.dedup_key + '">' +
+        '<div class="dl-row"><span class="dl-key">Message</span><span>' + escapeHtml(a.message) + '</span></div>' +
+        (a.metadata && Object.keys(a.metadata).length > 0 ? '<div class="dl-row"><span class="dl-key">Metadata</span><pre>' + JSON.stringify(a.metadata, null, 2) + '</pre></div>' : '') +
+        (a.resolved_at ? '<div class="dl-row"><span class="dl-key">Resolved</span><span>' + a.resolved_at.slice(0,16).replace('T',' ') + '</span></div>' : '') +
+      '</div></td></tr>';
+  }).join('');
+}
+
+function toggleDetail(key) {
+  var el = document.getElementById('detail-' + key);
+  if (!el) return;
+  el.classList.toggle('alert-detail-row-expanded');
+  var detail = document.getElementById('detail-content-' + key);
+  if (detail) detail.classList.toggle('open');
+}
+
+function ackAlert(dedupKey) {
+  api('POST', '/api/alerts/' + encodeURIComponent(dedupKey) + '/acknowledge').then(function(d) {
+    loadAlerts();
+  });
+}
+
+function escapeHtml(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+
+// ── credit / allowance thresholds ───────────────────────────────────────────
+// Read and written through /api/alerts/thresholds, the same payload the provider
+// watch reads, so this panel cannot drift from what actually fires.
+var thresholdData = null;
+
+function setThresholdStatus(msg, cls) {
+  var el = document.getElementById('thresholdStatus');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.className = 'threshold-status' + (cls ? ' ' + cls : '');
+}
+
+function loadThresholds(after) {
+  // `after(ok)` runs LAST, after the table is re-rendered: renderThresholds() clears the
+  // status line, so a message written before the reload is wiped before it can be read.
+  api('GET', '/api/alerts/thresholds').then(function(d) {
+    if (!d || d.error) {
+      setThresholdStatus('Could not load thresholds: ' + ((d && d.error) || 'no data'), 'err');
+      if (after) after(false);
+      return;
+    }
+    thresholdData = d;
+    renderThresholds();
+    if (after) after(true);
+  });
+}
+
+function renderThresholds() {
+  var host = document.getElementById('thresholdGroups');
+  if (!host || !thresholdData) return;
+  var providers = thresholdData.providers || {};
+  var names = Object.keys(providers).sort();
+  if (names.length === 0) {
+    host.innerHTML = '<p class="threshold-status">No providers are configured yet.</p>';
+    return;
+  }
+  var html = '';
+  var total = 0;
+  names.forEach(function(name) {
+    var p = providers[name];
+    var windows = p.windows || [];
+    total += windows.length;
+    var tags = '<span class="tag">' + windows.length + ' window' + (windows.length === 1 ? '' : 's') + '</span>';
+    if (!p.plugin) tags += ' <span class="tag warn">no cost plugin — nothing to read</span>';
+    if (!p.configured) tags += ' <span class="tag warn">plugin payloads but not a configured provider</span>';
+    html += '<details class="provider-group">' +
+      '<summary>' + escapeHtml(name) + ' ' + tags + '</summary>' +
+      '<table class="threshold-table">' +
+      '<caption class="sr-only">Credit floors for ' + escapeHtml(name) + '</caption>' +
+      '<thead><tr><th scope="col">Window</th><th scope="col">Vendor reports</th>' +
+      '<th scope="col">Warn</th><th scope="col">Critical</th><th scope="col">On</th>' +
+      '<th scope="col"><span class="sr-only">Actions</span></th></tr></thead>' +
+      '<tbody>' + windows.map(function(w) { return thresholdRow(name, w); }).join('') + '</tbody>' +
+      '</table></details>';
+  });
+  host.innerHTML = html;
+  var sub = document.getElementById('thresholdSummary');
+  if (sub) sub.textContent = names.length + ' providers, ' + total + ' windows — floors the provider watch applies';
+  setThresholdStatus('');
+}
+
+function thresholdRow(name, w) {
+  var id = 'thr-' + name + '-' + w.window;
+  var dir = w.direction === 'below' ? 'bad when below' : 'bad when above';
+  var reported;
+  if (w.reported === null || w.reported === undefined) {
+    reported = '<span class="muted">not reported</span>';
+  } else {
+    reported = Number(w.reported).toFixed(2) + ' ' + escapeHtml(w.reported_unit || '');
+    if (w.stale) {
+      // A number nobody re-read is not a current number — say when it was read.
+      var age = (w.age_min === null || w.age_min === undefined)
+        ? 'age unknown' : (w.age_min >= 2880 ? Math.round(w.age_min / 1440) + ' days old'
+                                            : (w.age_min >= 120 ? Math.round(w.age_min / 60) + ' h old'
+                                                                : Math.round(w.age_min) + ' min old'));
+      reported += '<br><span class="muted tag warn">stale: ' + age + '</span>';
+    } else if (w.age_min !== null && w.age_min !== undefined) {
+      reported += '<br><span class="muted">read ' + Math.round(w.age_min) + ' min ago</span>';
+    }
+  }
+  var dis = w.published ? '' : ' disabled';
+  return '<tr>' +
+    '<td>' + escapeHtml(w.label) + '<br><span class="dir">' + escapeHtml(w.window) + ' &middot; ' + dir +
+      (w.customised ? '<span class="customised">customised</span>' : '') + '</span></td>' +
+    '<td>' + reported + (w.published ? '' : '<br><span class="muted">vendor publishes no such window</span>') + '</td>' +
+    '<td><input type="number" step="0.01" min="0" id="' + id + '-warn" value="' + w.warn + '"' + dis +
+      ' aria-label="' + escapeHtml(name) + ' ' + escapeHtml(w.label) + ' warning floor"></td>' +
+    '<td><input type="number" step="0.01" min="0" id="' + id + '-crit" value="' + w.critical + '"' + dis +
+      ' aria-label="' + escapeHtml(name) + ' ' + escapeHtml(w.label) + ' critical floor"></td>' +
+    '<td><input type="checkbox" id="' + id + '-en"' + (w.enabled ? ' checked' : '') + dis +
+      ' aria-label="' + escapeHtml(name) + ' ' + escapeHtml(w.label) + ' enabled"></td>' +
+    '<td><button class="ack-btn" type="button" onclick="useThresholdDefault(\'' + name + '\',\'' + w.window +
+      '\')"' + dis + '>Default</button></td>' +
+    '</tr>';
+}
+
+function thresholdInputs(name, window_) {
+  var p = (thresholdData.providers || {})[name];
+  if (!p) return null;
+  for (var i = 0; i < (p.windows || []).length; i++) {
+    if (p.windows[i].window === window_) return { spec: p.windows[i], name: name, window: window_ };
+  }
+  return null;
+}
+
+function useThresholdDefault(name, window_) {
+  var found = thresholdInputs(name, window_);
+  if (!found) return;
+  document.getElementById('thr-' + name + '-' + window_ + '-warn').value = found.spec.default_warn;
+  document.getElementById('thr-' + name + '-' + window_ + '-crit').value = found.spec.default_critical;
+  setThresholdStatus('Unsaved: ' + name + '/' + window_ + ' reset to defaults');
+}
+
+function resetThresholdInputs() {
+  renderThresholds();
+  setThresholdStatus('Edits reverted');
+}
+
+function collectThresholds() {
+  var payload = {};
+  var providers = (thresholdData || {}).providers || {};
+  var bad = null;
+  Object.keys(providers).forEach(function(name) {
+    var p = providers[name];
+    (p.windows || []).forEach(function(w) {
+      if (!w.published) return;  // no number to floor: the vendor does not report it
+      var id = 'thr-' + name + '-' + w.window;
+      var warnEl = document.getElementById(id + '-warn');
+      var critEl = document.getElementById(id + '-crit');
+      var enEl = document.getElementById(id + '-en');
+      var warn = parseFloat(warnEl.value);
+      var crit = parseFloat(critEl.value);
+      if (isNaN(warn) || isNaN(crit)) { bad = name + '/' + w.window + ': enter both floors'; return; }
+      if (w.direction === 'below' && crit > warn) { bad = name + '/' + w.window + ': critical must be at or below warn (bad when low)'; return; }
+      if (w.direction === 'above' && crit < warn) { bad = name + '/' + w.window + ': critical must be at or above warn (bad when high)'; return; }
+      payload[name] = payload[name] || {};
+      payload[name][w.window] = { warn: warn, critical: crit, enabled: !!(enEl && enEl.checked) };
+    });
+  });
+  return { thresholds: payload, error: bad };
+}
+
+function saveThresholds() {
+  var collected = collectThresholds();
+  if (collected.error) { setThresholdStatus(collected.error, 'err'); return; }
+  var saveBtn = document.getElementById('thresholdSave');
+  if (saveBtn) saveBtn.disabled = true;
+  api('PUT', '/api/alerts/thresholds', { thresholds: collected.thresholds }).then(function(d) {
+    if (saveBtn) saveBtn.disabled = false;
+    if (!d || d.error) { setThresholdStatus('Not saved: ' + ((d && d.error) || 'no response'), 'err'); return; }
+    var n = 0;
+    Object.keys(collected.thresholds).forEach(function(k) { n += Object.keys(collected.thresholds[k]).length; });
+    // Reload first, then confirm: the reload re-renders the table and clearing the status
+    // is part of that, so the confirmation must be the last write.
+    loadThresholds(function() {
+      setThresholdStatus('Saved ' + n + ' floor' + (n === 1 ? '' : 's')
+        + ' — the watch applies them at its next run', 'ok');
+    });
+  });
+}
+
+loadAlerts();
+setInterval(loadAlerts, 30000); // auto-refresh every 30s
+loadThresholds();
+</script>
+{% endif %}

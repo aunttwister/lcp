@@ -1,0 +1,770 @@
+"""Entity-owned HTTP endpoint mixin(s): Alerts, budgets, cost plugins, and usage stats."""
+
+from __future__ import annotations
+
+import base64
+import ipaddress
+import json
+import os
+from datetime import timedelta, timezone
+from typing import Any, Optional
+from urllib.parse import urlparse, parse_qs
+
+from ...api.logging_config import get_logger
+from ...api.provider_type import type_of
+from ...api.models import Request as RequestModel, Budget, ApiKey, FailoverEvent
+from ...api.wire_anthropic import (
+    ANTHROPIC_API_VERSION,
+    ANTHROPIC_MESSAGES_PATH,
+    is_anthropic_model,
+    to_anthropic,
+)
+from .. import endpoints as _ep
+from .common import *  # noqa: F401, F403
+
+logger = get_logger("lcp.server")
+
+
+class AlertEndpoints:
+    """Alert listing, config, webhook testing, credit/allowance floors."""
+
+    path: Any
+    config: Any
+    _send_json: Any
+    _read_body: Any
+    _audit: Any
+
+    def _serve_alerts_list(self):
+        am = _ep.resolve_service("alert_manager", fallback=_ep.get_alert_manager)
+        limit = 100
+        status = None
+        parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
+        if "limit" in params:
+            limit = int(params["limit"][0])
+        if "status" in params:
+            status = params["status"][0]
+        alerts = am.list_alerts(limit=limit, status=status)
+        self._send_json({"alerts": alerts})
+
+    def _serve_alerts_active(self):
+        am = _ep.resolve_service("alert_manager", fallback=_ep.get_alert_manager)
+        self._send_json({"alerts": am.get_active_alerts()})
+
+    def _serve_alerts_config(self):
+        am = _ep.resolve_service("alert_manager", fallback=_ep.get_alert_manager)
+        self._send_json({"config": am.config})
+
+    def _serve_alerts_config_update(self):
+        try:
+            body = self._read_body()
+        except Exception:
+            self._send_json({"error": "invalid JSON body"}, 400)
+            return
+        am = _ep.resolve_service("alert_manager", fallback=_ep.get_alert_manager)
+        config = am.update_config(body)
+        self._audit("alerts.config_update")
+        self._send_json({"ok": True, "config": config})
+
+    # ── credit / allowance floors ─────────────────────────────────────────
+    # The Alerts page's Thresholds panel and the L2 provider watch read the SAME
+    # payload, so what the panel shows is what the watch applies. Floors live in the
+    # settings store (one overrides object), never in the watch script.
+
+    def _serve_alert_thresholds(self):
+        """Per-provider, per-window floors + which windows the vendor reports."""
+        from ...api import alert_thresholds as at
+        from ...api.cost_cache import cached_plugin_payloads, get_cost_cache, get_settings
+        settings = _ep.resolve_service("settings", fallback=get_settings)
+        registry = _ep.resolve_service("pricing", fallback=_ep.get_registry)
+        cache = _ep.resolve_service("cost_cache", fallback=get_cost_cache)
+        if cache is None:
+            balances = registry.fetch_all_balances()
+            subs = registry.fetch_all_subscriptions()
+        else:
+            balances = cached_plugin_payloads(cache, "balance", registry)
+            subs = cached_plugin_payloads(cache, "subscription", registry)
+        configured = sorted((self.config.providers or {}).keys()) if self.config else []
+        stored = at.load(settings)
+        merged = at.effective(settings)
+        providers: dict[str, dict] = {}
+        # Every provider that is configured, plus any the plugin cache still carries
+        # (a payload for a provider no longer in the config is a real finding), plus any
+        # provider that already has a stored floor.
+        for name in sorted(set(configured) | set(balances) | set(subs) | set(stored)):
+            published = at.published_windows(name, balances, subs)
+            rows = []
+            for window in at.windows_for(name, balances, subs):
+                spec = at.WINDOWS[window]
+                floor = (merged.get(name) or {}).get(window) or {}
+                value, unit = at.reported_value(name, window, balances, subs)
+                source_payload = ((balances if window in ("balance", "available_credits")
+                                   else subs).get(name) or {})
+                age_min, is_stale = at.staleness(source_payload)
+                rows.append({
+                    "window": window,
+                    "label": spec["label"],
+                    "hint": spec["hint"],
+                    "unit": spec["unit"],
+                    "direction": spec["direction"],
+                    "warn": floor.get("warn", spec["warn"]),
+                    "critical": floor.get("critical", spec["critical"]),
+                    "enabled": bool(floor.get("enabled", True)),
+                    "default_warn": spec["warn"],
+                    "default_critical": spec["critical"],
+                    "customised": window in (stored.get(name) or {}),
+                    "published": window in published,
+                    "reported": value,
+                    "reported_unit": unit,
+                    # A number nobody re-read is not a current number: the panel must not
+                    # show a six-day-old 0.00 as if it just came from the vendor.
+                    "stale": is_stale,
+                    "age_min": round(age_min, 1) if age_min is not None else None,
+                    "fetched_at": source_payload.get("fetched_at"),
+                    "read_error": source_payload.get("_error") or source_payload.get("_stale_error"),
+                })
+            providers[name] = {
+                "configured": name in configured,
+                "plugin": bool(balances.get(name) or subs.get(name)),
+                "windows": rows,
+            }
+        self._send_json({
+            "providers": providers,
+            "configured_providers": configured,
+            "note": at.DEFAULTS_NOTE,
+            "settings_key": at.SETTINGS_KEY,
+        })
+
+    def _serve_alert_thresholds_update(self):
+        """Persist floors. Body: ``{"thresholds": {...}}`` (or the object itself)."""
+        from ...api import alert_thresholds as at
+        from ...api.cost_cache import get_settings
+        try:
+            body = self._read_body()
+        except Exception:
+            self._send_json({"error": "invalid JSON body"}, 400)
+            return
+        settings = _ep.resolve_service("settings", fallback=get_settings)
+        payload = body.get("thresholds") if isinstance(body, dict) else body
+        try:
+            # Validate FIRST: a floor that could never fire is the operator's mistake and
+            # must be reported as such even if the store happens to be unavailable.
+            normalised = at.validate(payload or {})
+        except at.ThresholdError as exc:
+            self._send_json({"error": str(exc)}, 400)
+            return
+        if settings is None:
+            self._send_json({"error": "no settings store available"}, 503)
+            return
+        written = at.persist(settings, normalised)
+        self._audit("alerts.thresholds_update")
+        self._send_json({"ok": True, "thresholds": written,
+                         "effective": at.effective(settings)})
+
+    def _serve_alert_acknowledge(self, alert_id: str):
+        am = _ep.resolve_service("alert_manager", fallback=_ep.get_alert_manager)
+        ok = am.acknowledge(alert_id)
+        if ok:
+            self._audit("alerts.acknowledge", alert_id=alert_id)
+            self._send_json({"ok": True, "acknowledged": alert_id})
+        else:
+            self._send_json({"error": "alert not found"}, 404)
+
+    def _serve_alerts_test_webhook(self):
+        am = _ep.resolve_service("alert_manager", fallback=_ep.get_alert_manager)
+        result = am.test_webhook()
+        self._send_json(result)
+
+
+class BudgetEndpoints:
+    """Budget CRUD and status."""
+
+    path: Any
+    engine: Any
+    _send_json: Any
+    _read_body: Any
+
+    def _serve_budgets_list(self):
+        """GET /api/budgets — list all budgets."""
+        try:
+            with _ep.get_session(self.engine) as session:
+                budgets = session.query(Budget).order_by(Budget.created_at.desc()).all()
+                result = []
+                for b in budgets:
+                    key_name = None
+                    if b.key_id:
+                        key = session.query(ApiKey).filter(ApiKey.id == b.key_id).first()
+                        key_name = key.name if key else None
+                    result.append({
+                        "id": b.id,
+                        "name": b.name,
+                        "key_id": b.key_id,
+                        "key_name": key_name,
+                        "profile": b.profile,
+                        "amount": b.amount,
+                        "current_spend": b.current_spend,
+                        "period": b.period,
+                        "threshold_pct": b.threshold_pct,
+                        "action": b.action,
+                        "status": b.status,
+                        "created_at": b.created_at,
+                        "last_alert_at": b.last_alert_at,
+                    })
+                self._send_json({"budgets": result})
+        except Exception as e:
+            logger.error("budgets_list_failed", error=str(e))
+            self._send_json({"error": str(e)}, 500)
+
+    def _serve_budget_create(self):
+        """POST /api/budgets — create a budget."""
+        try:
+            body = self._read_body()
+        except Exception:
+            self._send_json({"error": "invalid JSON body"}, 400)
+            return
+        try:
+            with _ep.get_session(self.engine) as session:
+                budget = Budget(
+                    name=body.get("name", ""),
+                    key_id=body.get("key_id") or None,
+                    profile=body.get("profile") or None,
+                    amount=float(body.get("amount", 0)),
+                    period=body.get("period", "monthly"),
+                    threshold_pct=body.get("threshold_pct", "80"),
+                    action=body.get("action", "log"),
+                )
+                session.add(budget)
+                session.commit()
+                self._audit("budget.create", budget_id=budget.id,
+                            name=budget.name, profile=body.get("profile") or None)
+                self._send_json({"ok": True, "budget": {"id": budget.id, "name": budget.name}})
+        except Exception as e:
+            logger.error("budget_create_failed", error=str(e))
+            self._send_json({"error": str(e)}, 500)
+
+    def _serve_budget_update(self, budget_id: str):
+        """PUT /api/budgets/{id} — update a budget."""
+        try:
+            body = self._read_body()
+        except Exception:
+            self._send_json({"error": "invalid JSON body"}, 400)
+            return
+        try:
+            bid = int(budget_id)
+        except ValueError:
+            self._send_json({"error": "invalid budget id"}, 400)
+            return
+        try:
+            with _ep.get_session(self.engine) as session:
+                budget = session.query(Budget).filter(Budget.id == bid).first()
+                if not budget:
+                    self._send_json({"error": "budget not found"}, 404)
+                    return
+                if "name" in body:
+                    budget.name = body["name"]
+                if "key_id" in body:
+                    budget.key_id = body["key_id"] or None
+                if "profile" in body:
+                    budget.profile = body["profile"] or None
+                if "amount" in body:
+                    budget.amount = float(body["amount"])
+                if "period" in body:
+                    budget.period = body["period"]
+                if "threshold_pct" in body:
+                    budget.threshold_pct = body["threshold_pct"]
+                if "action" in body:
+                    budget.action = body["action"]
+                if "status" in body:
+                    budget.status = body["status"]
+                session.commit()
+                self._audit("budget.update", budget_id=bid)
+                self._send_json({"ok": True, "updated": budget_id})
+        except Exception as e:
+            logger.error("budget_update_failed", error=str(e))
+            self._send_json({"error": str(e)}, 500)
+
+    def _serve_budget_delete(self, budget_id: str):
+        """DELETE /api/budgets/{id} — delete a budget."""
+        try:
+            bid = int(budget_id)
+        except ValueError:
+            self._send_json({"error": "invalid budget id"}, 400)
+            return
+        try:
+            with _ep.get_session(self.engine) as session:
+                budget = session.query(Budget).filter(Budget.id == bid).first()
+                if not budget:
+                    self._send_json({"error": "budget not found"}, 404)
+                    return
+                session.delete(budget)
+                session.commit()
+                self._audit("budget.delete", budget_id=bid)
+                self._send_json({"ok": True, "deleted": bid})
+        except Exception as e:
+            logger.error("budget_delete_failed", error=str(e))
+            self._send_json({"error": str(e)}, 500)
+
+    def _serve_budgets_status(self):
+        """GET /api/budgets/status — current spend vs budget for all active budgets."""
+        try:
+            with _ep.get_session(self.engine) as session:
+                budgets = session.query(Budget).filter(Budget.status == "active").all()
+                result = []
+                for b in budgets:
+                    pct = (b.current_spend / b.amount * 100) if b.amount > 0 else 0
+                    result.append({
+                        "id": b.id,
+                        "name": b.name,
+                        "profile": b.profile,
+                        "amount": b.amount,
+                        "current_spend": b.current_spend,
+                        "spend_pct": round(pct, 1),
+                        "period": b.period,
+                        "action": b.action,
+                        "thresholds": [int(t) for t in b.threshold_pct.split(",") if t],
+                    })
+                self._send_json({"budgets": result})
+        except Exception as e:
+            logger.error("budgets_status_failed", error=str(e))
+            self._send_json({"error": str(e)}, 500)
+
+
+class PluginEndpoints:
+    """Cost tracking plugin endpoints."""
+
+    path: Any
+    _send_json: Any
+
+    def _serve_plugin_usage(self):
+        """Return aggregated usage from all cost tracking plugins."""
+        qs = parse_qs(urlparse(self.path).query)
+        start = qs.get("start", [None])[0]
+        end = qs.get("end", [None])[0]
+        data = _ep.resolve_service("pricing", fallback=_ep.get_registry).fetch_all_usage(start_date=start, end_date=end)
+        self._send_json({"plugin_usage": data})
+
+    def _serve_plugin_balances(self):
+        """Return account balances from all cost tracking plugins.
+
+        Served from the DB cache (refreshed by the background scraper) when
+        the cache is initialized; otherwise falls back to a live fetch.
+        """
+        from ...api.cost_cache import cached_plugin_payloads, get_cost_cache
+        cache = _ep.resolve_service("cost_cache", fallback=get_cost_cache)
+        if cache is None:
+            data = _ep.resolve_service("pricing", fallback=_ep.get_registry).fetch_all_balances()
+        else:
+            data = cached_plugin_payloads(cache, "balance", _ep.resolve_service("pricing", fallback=_ep.get_registry))
+        self._send_json({"plugin_balances": data})
+
+    def _serve_plugin_summary(self):
+        """Return rich provider summaries (usage limits, balance, etc.)."""
+        data = _ep.resolve_service("pricing", fallback=_ep.get_registry).fetch_all_summaries()
+        self._send_json({"plugin_summaries": data})
+
+    def _serve_plugin_subscriptions(self):
+        """Return subscription usage snapshots from all cost plugins.
+
+        Served from the DB cache (refreshed by the background scraper) when
+        the cache is initialized; otherwise falls back to a live fetch.
+        """
+        from ...api.cost_cache import cached_plugin_payloads, get_cost_cache
+        cache = _ep.resolve_service("cost_cache", fallback=get_cost_cache)
+        if cache is None:
+            data = _ep.resolve_service("pricing", fallback=_ep.get_registry).fetch_all_subscriptions()
+        else:
+            data = cached_plugin_payloads(cache, "subscription", _ep.resolve_service("pricing", fallback=_ep.get_registry))
+        self._send_json({"plugin_subscriptions": data})
+
+    def _serve_plugin_cookie_get(self, provider: str):
+        """Return whether a UI-managed cookie exists for a provider (never the value)."""
+        store = _ep._credential_store_for(self)
+        has = bool(store and store.has_cookie(provider))
+        self._send_json({"provider": provider, "has_cookie": has})
+
+    def _serve_plugin_cookie_set(self, provider: str):
+        """POST body {cookie: '...'} to upsert (or clear) a UI-managed cookie."""
+        try:
+            body = self._read_body()
+        except Exception:
+            self._send_json({"error": "invalid JSON body"}, 400)
+            return
+        cookie = (body.get("cookie") or "").strip()
+        store = _ep._credential_store_for(self)
+        if store is None:
+            self._send_json({"error": "credential store not initialized"}, 500)
+            return
+        store.set_cookie(provider, cookie)
+        # New/cleared credentials invalidate the cached scrape for this provider
+        # and re-scrape it in the background (never blocking this request).
+        from ...api.cost_cache import get_cost_cache, get_refresher
+        cache = _ep.resolve_service("cost_cache", fallback=get_cost_cache)
+        if cache is not None:
+            cache.invalidate(provider=provider)
+        refresher = _ep.resolve_service("refresher", fallback=get_refresher)
+        if refresher is not None:
+            refresher.request_refresh(provider=provider)
+        self._audit("plugin.cookie_set", provider=provider, has_cookie=bool(cookie))
+        self._send_json({"ok": True, "provider": provider, "has_cookie": bool(cookie)})
+
+    def _serve_plugin_workspace_id_get(self, provider: str):
+        """Return whether a UI-managed workspace ID exists for a provider."""
+        store = _ep._credential_store_for(self)
+        has = bool(store and store.has_workspace_id(provider))
+        self._send_json({"provider": provider, "has_workspace_id": has})
+
+    def _serve_plugin_workspace_id_set(self, provider: str):
+        """POST body {workspace_id: 'wrk_...'} to upsert (or clear) a UI-managed workspace ID."""
+        try:
+            body = self._read_body()
+        except Exception:
+            self._send_json({"error": "invalid JSON body"}, 400)
+            return
+        ws_id = (body.get("workspace_id") or "").strip()
+        store = _ep._credential_store_for(self)
+        if store is None:
+            self._send_json({"error": "credential store not initialized"}, 500)
+            return
+        store.set_workspace_id(provider, ws_id)
+        # Invalidate + background re-scrape (see cookie-set handler).
+        from ...api.cost_cache import get_cost_cache, get_refresher
+        cache = _ep.resolve_service("cost_cache", fallback=get_cost_cache)
+        if cache is not None:
+            cache.invalidate(provider=provider)
+        refresher = _ep.resolve_service("refresher", fallback=get_refresher)
+        if refresher is not None:
+            refresher.request_refresh(provider=provider)
+        self._audit("plugin.workspace_id_set", provider=provider,
+                    has_workspace_id=bool(ws_id))
+        self._send_json({"ok": True, "provider": provider, "has_workspace_id": bool(ws_id)})
+
+
+class UsageEndpoints:
+    """Usage statistics and usage page."""
+
+    config: Any
+    engine: Any
+    path: Any
+    _send_json: Any
+    send_response: Any
+    send_header: Any
+    end_headers: Any
+    wfile: Any
+
+    def _serve_usage_stats_api(self):
+        """Return per-provider aggregates: daily spending, by-model, by-profile.
+
+        Accepts ?provider=X&days=N or ?provider=X&start=YYYY-MM-DD&end=YYYY-MM-DD.
+        """
+        from sqlalchemy import func, true
+
+        qs = parse_qs(urlparse(self.path).query)
+        provider = qs.get("provider", [None])[0]
+        days = int(qs.get("days", ["30"])[0])
+        start_str = qs.get("start", [None])[0]
+        end_str = qs.get("end", [None])[0]
+
+        try:
+            with _ep.get_session(self.engine) as session:
+                base_filter = [RequestModel.success == 1]
+                if provider:
+                    base_filter.append(RequestModel.provider == provider)
+
+                # Date range: use start/end if provided, else use days limit
+                if start_str and end_str:
+                    base_filter.append(RequestModel.timestamp >= start_str)
+                    base_filter.append(RequestModel.timestamp <= end_str + "T23:59:59")
+                    daily_date_filter = RequestModel.timestamp.between(start_str, end_str + "T23:59:59")
+                else:
+                    daily_date_filter = true()
+
+                # Daily spending trend
+                daily_q = (
+                    session.query(
+                        func.substr(RequestModel.timestamp, 1, 10).label("date"),
+                        func.coalesce(func.sum(RequestModel.cost), 0).label("cost"),
+                        func.count(RequestModel.id).label("requests"),
+                        func.coalesce(func.sum(RequestModel.prompt_tokens), 0).label("prompt_tokens"),
+                        func.coalesce(func.sum(RequestModel.completion_tokens), 0).label("completion_tokens"),
+                        func.coalesce(func.sum(RequestModel.cache_hit_tokens), 0).label("cache_hit_tokens"),
+                        func.coalesce(func.sum(RequestModel.cache_miss_tokens), 0).label("cache_miss_tokens"),
+                        func.coalesce(func.sum(RequestModel.latency_ms), 0).label("latency_ms"),
+                    )
+                )
+                for f in base_filter:
+                    daily_q = daily_q.filter(f)
+                if not (start_str and end_str):
+                    daily_q = daily_q.filter(daily_date_filter)
+                daily_rows = (
+                    daily_q
+                    .group_by(func.substr(RequestModel.timestamp, 1, 10))
+                    .order_by(func.substr(RequestModel.timestamp, 1, 10).desc())
+                    .limit(days)
+                    .all()
+                )
+
+                # Build lookup of existing data keyed by date
+                daily_map = {}
+                for r in daily_rows:
+                    total_tok = r.prompt_tokens + r.completion_tokens
+                    daily_map[r.date] = {
+                        "cost": float(r.cost),
+                        "requests": r.requests,
+                        "prompt_tokens": r.prompt_tokens,
+                        "completion_tokens": r.completion_tokens,
+                        "cache_hit_tokens": r.cache_hit_tokens,
+                        "cache_miss_tokens": r.cache_miss_tokens,
+                        "tokens": total_tok,
+                        "latency_ms": r.latency_ms,
+                    }
+
+                # Determine full date range to fill gaps with zero-usage days
+                if start_str and end_str:
+                    date_end = _ep.datetime.strptime(end_str, "%Y-%m-%d").date()
+                    date_start = _ep.datetime.strptime(start_str, "%Y-%m-%d").date()
+                else:
+                    date_end = _ep.datetime.utcnow().date()
+                    date_start = date_end - timedelta(days=days - 1)
+
+                # Generate every date in the range, inserting zeros for missing days
+                daily = []
+                d = date_start
+                while d <= date_end:
+                    ds = d.strftime("%Y-%m-%d")
+                    if ds in daily_map:
+                        daily.append({"date": ds, **daily_map[ds]})
+                    else:
+                        daily.append({
+                            "date": ds, "cost": 0, "requests": 0,
+                            "prompt_tokens": 0, "completion_tokens": 0,
+                            "cache_hit_tokens": 0, "cache_miss_tokens": 0,
+                            "tokens": 0, "latency_ms": 0,
+                        })
+                    d += timedelta(days=1)
+
+                # Per-model aggregates (with cache tokens).
+                # CUR bug: model_q and profile_q ignored the days window — the
+                # tables under "Daily Spending (N days)" aggregated ALL TIME
+                # while the chart showed the window, so deepseek read $234 in
+                # the table and $0 in the chart at once. Scope them the same.
+                # while the chart showed the window. Scope them the same.
+                # Same first day as the daily chart above. The chart fills CALENDAR
+                # days (date_start..date_end), while this filter used to be a
+                # rolling utcnow-days window — so at days=7 the totals and both
+                # breakdown tables described 11/16 06:00 onward while the chart and
+                # its min/max described 11/17 onward, and the cards read 8.8M
+                # tokens the chart could not show (30d: 94.5M / 7.3%). One range,
+                # named once.
+                window = [RequestModel.timestamp >= date_start.isoformat()] if not (start_str and end_str) else []
+                model_q = (
+                    session.query(
+                        RequestModel.model,
+                        func.coalesce(func.sum(RequestModel.cost), 0).label("cost"),
+                        func.count(RequestModel.id).label("requests"),
+                        func.coalesce(func.sum(RequestModel.prompt_tokens), 0).label("prompt_tokens"),
+                        func.coalesce(func.sum(RequestModel.completion_tokens), 0).label("completion_tokens"),
+                        func.coalesce(func.sum(RequestModel.cache_hit_tokens), 0).label("cache_hit_tokens"),
+                        func.coalesce(func.sum(RequestModel.cache_miss_tokens), 0).label("cache_miss_tokens"),
+                    )
+                )
+                for f in base_filter + window:
+                    model_q = model_q.filter(f)
+                model_rows = model_q.group_by(RequestModel.model).order_by(func.sum(RequestModel.cost).desc()).all()
+
+                # Compute cache savings from gateway config pricing
+                total_cache_savings = 0.0
+                for r in model_rows:
+                    try:
+                        pricing = self.config.get_pricing(provider or "deepseek", r.model)
+                        if pricing and r.cache_hit_tokens > 0:
+                            savings = (r.cache_hit_tokens / 1_000_000) * (
+                                pricing["cache_miss"] - pricing["cache_hit"]
+                            )
+                            total_cache_savings += savings
+                    except Exception:
+                        pass
+
+                by_model = {
+                    r.model: {
+                        "cost": float(r.cost),
+                        "requests": r.requests,
+                        "prompt_tokens": r.prompt_tokens,
+                        "completion_tokens": r.completion_tokens,
+                        "cache_hit_tokens": r.cache_hit_tokens,
+                        "cache_miss_tokens": r.cache_miss_tokens,
+                    }
+                    for r in model_rows
+                }
+
+                # Per-profile aggregates (same window as the daily chart — see
+                # the CUR bug note above)
+                profile_q = (
+                    session.query(
+                        RequestModel.profile,
+                        func.coalesce(func.sum(RequestModel.cost), 0).label("cost"),
+                        func.count(RequestModel.id).label("requests"),
+                        func.coalesce(func.sum(RequestModel.prompt_tokens), 0).label("prompt_tokens"),
+                        func.coalesce(func.sum(RequestModel.completion_tokens), 0).label("completion_tokens"),
+                    )
+                )
+                for f in base_filter + window:
+                    profile_q = profile_q.filter(f)
+                profile_rows = profile_q.group_by(RequestModel.profile).order_by(func.sum(RequestModel.cost).desc()).all()
+                by_profile = {
+                    r.profile: {
+                        "cost": float(r.cost),
+                        "requests": r.requests,
+                        "prompt_tokens": r.prompt_tokens,
+                        "completion_tokens": r.completion_tokens,
+                    }
+                    for r in profile_rows
+                }
+
+                # Totals (respect date range) — same window as model/profile
+                total_q = (
+                    session.query(
+                        func.coalesce(func.sum(RequestModel.cost), 0).label("cost"),
+                        func.count(RequestModel.id).label("requests"),
+                        func.coalesce(func.sum(RequestModel.prompt_tokens + RequestModel.completion_tokens), 0).label("tokens"),
+                        func.coalesce(func.sum(RequestModel.latency_ms), 0).label("latency_ms"),
+                    )
+                )
+                for f in base_filter + window:
+                    total_q = total_q.filter(f)
+                total_row = total_q.first()
+                total_cost = float(total_row.cost) if total_row else 0
+                total_requests = total_row.requests if total_row else 0
+                total_tokens = int(total_row.tokens) if total_row and total_row.tokens else 0
+                total_latency_ms = int(total_row.latency_ms) if total_row else 0
+
+                # Aggregate cache stats
+                cache_hit = sum(r.cache_hit_tokens for r in model_rows)
+                cache_miss = sum(r.cache_miss_tokens for r in model_rows)
+
+            self._send_json({
+                "provider": provider,
+                "daily": daily,
+                "by_model": by_model,
+                "by_profile": by_profile,
+                "totals": {
+                    "cost": total_cost,
+                    "requests": total_requests,
+                    "tokens": total_tokens,
+                    "prompt_tokens": sum(r.prompt_tokens for r in model_rows),
+                    "completion_tokens": sum(r.completion_tokens for r in model_rows),
+                    "latency_ms": total_latency_ms,
+                },
+                "cache": {
+                    "hit_tokens": cache_hit,
+                    "miss_tokens": cache_miss,
+                    "savings": round(total_cache_savings, 6),
+                },
+            })
+        except Exception as e:
+            self._send_json({"error": str(e)}, 500)
+
+    def _serve_usage_totals_api(self):
+        """Return just the totals for a date range — lightweight endpoint for date-filter pills."""
+        from sqlalchemy import func
+
+        qs = parse_qs(urlparse(self.path).query)
+        provider = qs.get("provider", [None])[0]
+        start_str = qs.get("start", [None])[0]
+        end_str = qs.get("end", [None])[0]
+
+        try:
+            with _ep.get_session(self.engine) as session:
+                filters = [RequestModel.success == 1]
+                if provider:
+                    filters.append(RequestModel.provider == provider)
+                if start_str and end_str:
+                    filters.append(RequestModel.timestamp >= start_str)
+                    filters.append(RequestModel.timestamp <= end_str + "T23:59:59")
+
+                total_q = (
+                    session.query(
+                        func.coalesce(func.sum(RequestModel.cost), 0).label("cost"),
+                        func.count(RequestModel.id).label("requests"),
+                        func.coalesce(func.sum(RequestModel.prompt_tokens + RequestModel.completion_tokens), 0).label("tokens"),
+                    )
+                )
+                for f in filters:
+                    total_q = total_q.filter(f)
+                row = total_q.first()
+                result = {
+                    "provider": provider,
+                    "start": start_str,
+                    "end": end_str,
+                    "cost": float(row.cost) if row else 0,
+                    "requests": row.requests if row else 0,
+                    "tokens": int(row.tokens) if row and row.tokens else 0,
+                }
+            self._send_json(result)
+        except Exception as e:
+            self._send_json({"error": str(e)}, 500)
+
+    def _serve_usage_profile_series_api(self):
+        """Per-profile daily series, for the braille sparklines on /profiles.
+
+        One query for every profile at once (`GROUP BY profile, date`) so the
+        page can render N cards from a single request instead of N. Days with
+        no successful calls are filled with 0 so a gap in the sparkline means
+        "no traffic", not "no data" — the two must not look alike.
+        """
+        from sqlalchemy import func
+        from datetime import date, timedelta
+
+        qs = parse_qs(urlparse(self.path).query)
+        try:
+            days = max(1, min(365, int(qs.get("days", ["30"])[0])))
+        except (TypeError, ValueError):
+            days = 30
+
+        end_day = date.today()
+        start_day = end_day - timedelta(days=days - 1)
+        dates = [(start_day + timedelta(days=i)).isoformat() for i in range(days)]
+
+        try:
+            with _ep.get_session(self.engine) as session:
+                rows = (
+                    session.query(
+                        RequestModel.profile,
+                        func.substr(RequestModel.timestamp, 1, 10).label("date"),
+                        func.coalesce(func.sum(RequestModel.cost), 0).label("cost"),
+                        func.count(RequestModel.id).label("requests"),
+                    )
+                    .filter(RequestModel.success == 1)
+                    .filter(RequestModel.timestamp >= start_day.isoformat())
+                    .group_by(RequestModel.profile, func.substr(RequestModel.timestamp, 1, 10))
+                    .all()
+                )
+        except Exception as e:  # noqa: BLE001 — a sparkline must never 500 a page
+            logger.warning("usage_profile_series_failed", error=str(e))
+            self._send_json({"days": days, "dates": dates, "profiles": {}})
+            return
+
+        by_profile: dict = {}
+        for r in rows:
+            name = r.profile or "—"
+            slot = by_profile.setdefault(name, {"cost": [0.0] * days, "requests": [0] * days})
+            if r.date in dates:
+                idx = dates.index(r.date)
+                slot["cost"][idx] = float(r.cost)
+                slot["requests"][idx] = int(r.requests)
+
+        out = {}
+        for name, slot in by_profile.items():
+            out[name] = {
+                "cost": [round(v, 6) for v in slot["cost"]],
+                "requests": slot["requests"],
+                "total_cost": round(sum(slot["cost"]), 6),
+                "total_requests": sum(slot["requests"]),
+            }
+
+        self._send_json({"days": days, "start": start_day.isoformat(),
+                         "end": end_day.isoformat(), "dates": dates,
+                         "profiles": out})
+
+    def _serve_usage_page(self):
+        """Legacy /usage — redirects to unified Spend & Alerts page."""
+        self._redirect("/spend")

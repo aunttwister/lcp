@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+pytest.importorskip("lancedb")
+
 from src.server import LCPHandler
 from src.api.memory.lancedb_backend import LanceDBMemoryBackend
 

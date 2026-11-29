@@ -1,0 +1,83 @@
+{% if tab == 'budgets' %}
+<script>
+(function () {
+  function esc(s) {
+    var d = document.createElement('div');
+    d.textContent = s == null ? '' : String(s);
+    return d.innerHTML;
+  }
+
+  function loadBudgets() {
+    var tbody = document.getElementById('budgetsTableBody');
+    if (!tbody) return;
+    api('GET', '/api/budgets').then(function (d) {
+      var list = (d && d.budgets) || [];
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="8" class="empty">No budgets configured yet. Create one above to track or cap spend.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map(function (b) {
+        var amount = Number(b.amount || 0);
+        var spend = Number(b.current_spend || 0);
+        var pct = amount > 0 ? Math.min(100, (spend / amount) * 100) : 0;
+        var fillCls = pct >= 100 ? 'over' : (pct >= 80 ? 'warn' : '');
+        var scope = b.profile
+          ? '<a class="chip mono" href="/profiles/' + encodeURIComponent(b.profile) + '">' + esc(b.profile) + '</a>'
+          : (b.key_name ? '<span class="chip">key: ' + esc(b.key_name) + '</span>' : '<span class="chip">global</span>');
+        var actBadge = b.action === 'block'
+          ? '<span class="badge badge-error">block 429</span>'
+          : '<span class="badge badge-fallback">alert</span>';
+        var stBadge = b.status === 'exceeded'
+          ? '<span class="badge badge-error">exceeded</span>'
+          : '<span class="badge badge-success">' + esc(b.status || 'active') + '</span>';
+        return '<tr>' +
+          '<td><b>' + esc(b.name || 'Unnamed') + '</b><div class="muted" style="font-size:0.7rem">alerts @ ' + esc(b.threshold_pct || '80') + '%</div></td>' +
+          '<td>' + scope + '</td>' +
+          '<td class="mono muted">' + esc(b.period || 'monthly') + '</td>' +
+          '<td><div class="bgt-bar"><div class="bgt-fill ' + fillCls + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+            '<div class="mono muted" style="font-size:0.68rem;margin-top:0.2rem">' + pct.toFixed(1) + '%</div></td>' +
+          '<td class="mono num">$' + spend.toFixed(2) + ' / $' + amount.toFixed(2) + '</td>' +
+          '<td>' + actBadge + '</td>' +
+          '<td>' + stBadge + '</td>' +
+          '<td style="text-align:right"><button type="button" class="btn-sm btn-danger" onclick="deleteBudgetRow(' + Number(b.id) + ')">Delete</button></td>' +
+          '</tr>';
+      }).join('');
+    }).catch(function () {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty">Could not load budgets.</td></tr>';
+    });
+  }
+
+  window.createBudgetRow = function () {
+    var msg = document.getElementById('bgtMsg');
+    var name = (document.getElementById('bgtName').value || '').trim();
+    var profile = document.getElementById('bgtProfile').value || null;
+    var amount = parseFloat(document.getElementById('bgtAmount').value);
+    var period = document.getElementById('bgtPeriod').value;
+    var action = document.getElementById('bgtAction').value;
+    var thresholds = (document.getElementById('bgtThresholds').value || '50,80,90').trim();
+    if (!name) { msg.textContent = 'Enter a budget name.'; return; }
+    if (!isFinite(amount) || amount <= 0) { msg.textContent = 'Enter a USD cap greater than 0.'; return; }
+    msg.textContent = 'Saving…';
+    api('POST', '/api/budgets', {
+      name: name, profile: profile, amount: amount,
+      period: period, action: action, threshold_pct: thresholds
+    }).then(function (d) {
+      if (d && d.error) { msg.textContent = d.error; return; }
+      document.getElementById('bgtName').value = '';
+      document.getElementById('bgtAmount').value = '';
+      msg.textContent = 'Budget created.';
+      loadBudgets();
+    }).catch(function () { msg.textContent = 'Failed to create budget.'; });
+  };
+
+  window.deleteBudgetRow = function (id) {
+    if (!confirm('Delete this budget?')) return;
+    fetch('/api/budgets/' + encodeURIComponent(id), { method: 'DELETE', credentials: 'same-origin' })
+      .then(function () { loadBudgets(); })
+      .catch(function () { loadBudgets(); });
+  };
+
+  loadBudgets();
+})();
+</script>
+{% endif %}
