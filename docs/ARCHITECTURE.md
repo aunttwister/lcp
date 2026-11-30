@@ -57,7 +57,26 @@ flowchart LR
 
 ---
 
-## 4. Codebase Structure
+## 4. Runtime Lifecycle, Automatic Plugin Load/Unload & Provider Adaptations
+
+### Declarative Component Runtime (`src/api/runtime.py`, `src/api/component.py`)
+All 14 gateway subsystems register as `Component` instances declaring `requires` and `provides`. At boot, `Runtime.start()` topologically orders setup, gracefully degrades optional or failing components (e.g. LanceDB `memory` when absent) to `INACTIVE` without blocking startup, supports live `reload(name)` (dispose → re-setup → notify dependents), and replays every component's returned disposer closure in **LIFO** order on shutdown. See [`component-runtime.md`](component-runtime.md) for the full component graph.
+
+### Automatic Provider Plugin Load & Unload (`src/api/cost_plugins/base.py`)
+Vendor cost/usage plugins (`deepseek`, `opencode`, `commandcode`, `anthropic`, `llamacpp`/`local`) follow a **factory-bound live load/unload pattern** owned by `CostPluginsComponent`:
+
+1. **Boot-time auto-wiring (`_wire_typed_providers`):** Every configured provider whose declared or inferred `type` matches a registered vendor factory gets its own isolated plugin instance (`registry.add_bound(name, plugin)`) bound to that provider's credential slot and spend rows — so multiple accounts of the same vendor (e.g. `deepseek` and `deepseek-backup`, or `commandcode` and `commandcode2`) operate independently.
+2. **Runtime auto-load (`ensure_provider` / `_wire_provider_plugin`):** Creating a provider or updating its `type` via `/api/providers` immediately instantiates and binds its plugin into the live `PluginRegistry` with **zero restart**, so pricing, balance queries, and scrape refreshes work on the very next request.
+3. **Runtime auto-unload (`drop_provider` / `_unwire_provider_plugin`):** Deleting or renaming a provider immediately forgets and unloads its bound plugin instance from the live registry (and re-binds under the new name on rename) so no stale credentials or background scrape jobs remain.
+4. **LIFO teardown (`on_shutdown`):** On runtime shutdown, the component disposer invokes `on_shutdown()` on every loaded plugin (for example, `LlamaCppCostPlugin` persists its local daily token accumulator to disk).
+
+### DeepSeek Provider Adaptations (`src/api/reasoning_store.py`, `src/api/cost_plugins/deepseek.py`)
+- **Automatic Thinking-Mode Reasoning Capture & Rehydration (`ReasoningStore`):** DeepSeek thinking models require `reasoning_content` to be echoed back on tool-calling assistant turns, whereas many OpenAI-compatible clients strip it when rebuilding multi-turn history. LCP automatically captures `reasoning_content` keyed by `tool_call_id` from both streaming SSE deltas (`capture_reasoning_from_sse`) and non-streaming responses (`capture_reasoning_from_response`), and automatically rehydrates it (or falls back to `reasoning_content: ""`) via `ensure_thinking_reasoning_content()` on subsequent turns — preventing HTTP 400 errors in multi-turn tool loops.
+- **Automatic Peak / Off-Peak Billing Windows (`select_rates` / `is_deepseek_peak`):** DeepSeek-backed pricing rows store base off-peak rates alongside 2× `peak_*` rates; `select_rates()` automatically selects the active rate triple at billing time from the request's UTC timestamp (`01:00–04:00` and `06:00–10:00` UTC Mon–Fri; weekends off-peak in full).
+
+---
+
+## 5. Codebase Structure
 
 ```text
 src/
@@ -77,7 +96,8 @@ src/
 │   ├── provider_type_store.py # Generalized DB-backed provider type axis
 │   ├── cost_estimator.py    # Token counting & USD pricing calculation
 │   ├── cost_cache.py        # SettingsStore, CostPluginCache, background refresher
-│   ├── cost_plugins/        # Provider usage/balance scrapers
+│   ├── cost_plugins/        # Provider plugins (deepseek, opencode, commandcode, anthropic, llamacpp)
+│   ├── reasoning_store.py   # DeepSeek thinking-mode reasoning_content capture & rehydration
 │   ├── alert_manager.py     # Deduplicated alerting + webhook dispatch
 │   ├── conv_store.py        # Conversation transcript store
 │   ├── conv_titler.py       # Scheduled & on-demand conversation titling
@@ -109,7 +129,7 @@ src/
 
 ---
 
-## 5. Database Schema (14 Active Tables, Alembic `042`)
+## 6. Database Schema (14 Active Tables, Alembic `042`)
 
 All migrations live under `alembic/versions/` and converge to a single head (`042`). On native non-Docker boots, `src/main.py` also ensures all active tables exist idempotently.
 
@@ -132,7 +152,7 @@ All migrations live under `alembic/versions/` and converge to a single head (`04
 
 ---
 
-## 6. Security Model
+## 7. Security Model
 
 - **Fail-closed admin startup:** `LCP_ADMIN_TOKEN` must be set (unless explicitly overridden with `LCP_ALLOW_ANONYMOUS_ADMIN=1` for throwaway local dev). Partial OIDC configs refuse to start rather than silently degrading.
 - **Credential encryption at rest:** Upstream provider API keys are Fernet-encrypted with `LCP_SECRET_KEY` before reaching SQLite. Plaintext keys are never returned by any HTTP endpoint or audit log.
