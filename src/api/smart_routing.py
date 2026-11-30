@@ -249,30 +249,61 @@ def available_classifier_models(config: Any) -> list[dict]:
     return out
 
 
-# ── Effort Classifier HTTP Call ──────────────────────────────────────────────
+# ── Effort / Closed-Set Classifier HTTP Call ────────────────────────────────
 
-def _build_effort_prompt(text: str) -> str:
+_TIER_DESCRIPTIONS: dict[str, str] = {
+    "trivial": "greetings, short factual lookups, quick rewrites, simple formatting",
+    "standard": "normal coding, single-file edits, debugging, explanations",
+    "complex": "multi-file architecture, subtle bugs, deep reasoning, system design",
+}
+_STRUCTURAL_TASKS = frozenset({"*", "vision", "has_tools", "short_turn"})
+_LABEL_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]*", re.IGNORECASE)
+
+
+def _normalise_allowed_labels(allowed_labels: Optional[list[str] | tuple[str, ...]]) -> list[str]:
+    if not allowed_labels:
+        return list(TIERS)
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in allowed_labels:
+        lbl = str(raw or "").strip().lower()
+        if lbl and lbl not in seen:
+            seen.add(lbl)
+            out.append(lbl)
+    return out or list(TIERS)
+
+
+def _build_effort_prompt(text: str, allowed_labels: Optional[list[str] | tuple[str, ...]] = None) -> str:
     clipped = (text or "").strip()[:MAX_PROMPT_CHARS]
+    labels = _normalise_allowed_labels(allowed_labels)
+    choices_str = ", ".join(labels)
+    bullet_lines = []
+    for lbl in labels:
+        if lbl in _TIER_DESCRIPTIONS:
+            bullet_lines.append(f"- {lbl}: {_TIER_DESCRIPTIONS[lbl]}")
+        else:
+            bullet_lines.append(f"- {lbl}: requests specifically about or requiring {lbl.replace('_', ' ')}")
+    bullets = "\n".join(bullet_lines)
     return (
-        "Classify the effort needed for this user request into ONE word: "
-        "trivial, standard, or complex.\n"
-        "- trivial: greetings, short factual lookups, quick rewrites, simple formatting\n"
-        "- standard: normal coding, single-file edits, debugging, explanations\n"
-        "- complex: multi-file architecture, subtle bugs, deep reasoning, system design\n"
-        "Reply with ONLY the single word (trivial, standard, or complex).\n\n"
+        f"Classify this user request into ONE label from this exact list: {choices_str}.\n"
+        f"{bullets}\n"
+        f"Reply with ONLY one label from [{choices_str}] and nothing else.\n\n"
         f"Request: {clipped}"
     )
 
 
-def _parse_tier_from_content(content: str) -> Optional[str]:
+def _parse_tier_from_content(content: str,
+                             allowed_labels: Optional[list[str] | tuple[str, ...]] = None) -> Optional[str]:
     if not isinstance(content, str) or not content.strip():
         return None
-    tokens = [t.lower() for t in _TOKEN_RE.findall(content)]
-    hits = [t for t in TIERS if t in tokens]
+    labels = _normalise_allowed_labels(allowed_labels)
+    allowed_set = set(labels)
+    tokens = [t.lower() for t in _LABEL_TOKEN_RE.findall(content)]
+    hits = [lbl for lbl in labels if lbl in tokens]
     if len(hits) == 1:
         return hits[0]
-    # Also accept first word if the model added brief punctuation/explanation
-    if tokens and tokens[0] in TIERS:
+    # Also accept first token if the model added brief punctuation/explanation
+    if tokens and tokens[0] in allowed_set:
         return tokens[0]
     return None
 
@@ -311,12 +342,15 @@ def classify_effort(
     provider_override: Optional[str] = None,
     model_override: Optional[str] = None,
     timeout_ms_override: Optional[int] = None,
+    allowed_labels: Optional[list[str] | tuple[str, ...]] = None,
 ) -> EffortResult:
-    """Call the configured fast/cheap provider to classify *text* into trivial|standard|complex.
+    """Call the configured fast/cheap provider to classify *text* into *allowed_labels*.
 
-    Never raises. Respects the gateway's SSRF guard on ``api_base``.
+    Defaults to ``("trivial", "standard", "complex")``. Never raises.
+    Respects the gateway's SSRF guard on ``api_base``.
     """
     t0 = time.monotonic()
+    labels = _normalise_allowed_labels(allowed_labels)
     cfg = get_classifier_config(config)
     prov = (provider_override if provider_override is not None else cfg["provider"]).strip()
     mod = (model_override if model_override is not None else cfg["model"]).strip()
@@ -352,7 +386,7 @@ def classify_effort(
     url = api_base if api_base.endswith("/chat/completions") else (api_base + "/chat/completions")
     payload = {
         "model": mod,
-        "messages": [{"role": "user", "content": _build_effort_prompt(text)}],
+        "messages": [{"role": "user", "content": _build_effort_prompt(text, labels)}],
         "temperature": 0,
         "max_tokens": 10,
         "stream": False,
@@ -380,11 +414,11 @@ def classify_effort(
         return EffortResult(tier=None, latency_ms=lat, provider=prov, model=mod,
                             raw=body[:240], error="Unexpected response shape (missing choices[0].message.content)")
 
-    tier = _parse_tier_from_content(content or "")
+    tier = _parse_tier_from_content(content or "", labels)
     if tier is None:
         return EffortResult(tier=None, latency_ms=lat, provider=prov, model=mod,
                             raw=str(content)[:240],
-                            error=f"Classifier returned unrecognized label: {str(content)[:80]!r}")
+                            error=f"Classifier returned unrecognized label (allowed={labels}): {str(content)[:80]!r}")
 
     logger.info("smart_classifier_ok", provider=prov, model=mod, tier=tier, latency_ms=lat)
     return EffortResult(tier=tier, latency_ms=lat, provider=prov, model=mod,
@@ -415,6 +449,57 @@ def extract_structural_signals(messages: list[dict], tools: Optional[list[dict]]
         "short_turn": (words > 0 and words < 15 and tool_count == 0),
         "intent_text": intent_text,
     }
+
+
+def _profile_classifier_space(
+    router: Any,
+    config: Any,
+    profile: str,
+    scfg: dict[str, Any],
+    avail: list[dict],
+) -> tuple[list[str], list[str], set[str]]:
+    """Compute the closed label set for an ``auto_tier`` profile.
+
+    Returns ``(mapped_tiers, custom_rule_tasks, distinct_tier_models)``:
+      * ``mapped_tiers``: subset of ``TIERS`` that actually map to a model in the active pool.
+      * ``custom_rule_tasks``: explicit non-structural ``task`` labels from active prefer/block rules.
+      * ``distinct_tier_models``: distinct models across ``mapped_tiers``.
+    """
+    pool_models = {s.get("model") for s in avail if s.get("model")}
+    tiers_map = scfg.get("tiers") or {}
+    mapped_tiers = [
+        t for t in TIERS
+        if (tiers_map.get(t) or "").strip() and (tiers_map.get(t) or "").strip() in pool_models
+    ]
+    distinct_models = {(tiers_map.get(t) or "").strip() for t in mapped_tiers}
+
+    custom_tasks: list[str] = []
+    seen: set[str] = set()
+    rules_fn = getattr(router, "_rules", None)
+    if callable(rules_fn):
+        try:
+            rules = rules_fn(config, profile) or []
+            if isinstance(rules, (list, tuple)):
+                for r in rules:
+                    if not isinstance(r, dict) or r.get("enabled") is False:
+                        continue
+                    if r.get("action") not in ("prefer", "block"):
+                        continue
+                    rprof = (r.get("profile") or "*").strip()
+                    if rprof not in ("*", profile):
+                        continue
+                    rtask = (r.get("task") or "").strip().lower()
+                    if (
+                        rtask
+                        and rtask not in _STRUCTURAL_TASKS
+                        and rtask not in TIERS
+                        and rtask not in seen
+                    ):
+                        seen.add(rtask)
+                        custom_tasks.append(rtask)
+        except Exception:  # noqa: BLE001 — mocked routers degrade cleanly
+            pass
+    return mapped_tiers, custom_tasks, distinct_models
 
 
 # ── Unified Smart Chain Resolver ─────────────────────────────────────────────
@@ -472,31 +557,70 @@ def resolve_smart_chain(
     # 4. Target model selection.
     if target_model is None:
         if mode == "auto_tier":
-            cached = get_cached_tier(profile, conversation_id)
-            if cached:
-                tier = cached
-                chosen_path = "auto_tier_cached"
-                note = f"Turn-1 cached tier={tier}"
-            else:
-                res = classify_effort(sig["intent_text"], config, engine=engine)
-                if res.tier:
-                    tier = res.tier
-                    set_cached_tier(profile, conversation_id, tier)
-                    chosen_path = "auto_tier"
-                    note = f"Classified tier={tier} via {res.provider}/{res.model} ({res.latency_ms}ms)"
-                else:
-                    tier = "standard"
-                    chosen_path = "auto_tier_fallback"
-                    note = f"Classifier fallback -> standard ({res.error})"
-            chosen_task = tier
-            mapped = (scfg["tiers"].get(tier) or scfg["tiers"].get("standard") or "").strip()
+            mapped_tiers, custom_rule_tasks, distinct_models = _profile_classifier_space(
+                router, config, profile, scfg, avail
+            )
             pool_models = {s.get("model") for s in avail}
-            if mapped and mapped in pool_models:
-                target_model = mapped
+
+            # Skip the classifier completely when <=1 distinct model is mapped and
+            # there are no custom rule labels to distinguish (0 ms, 0 tokens).
+            if not custom_rule_tasks and len(distinct_models) <= 1:
+                sole_tier = mapped_tiers[0] if mapped_tiers else "standard"
+                sole_model = (scfg["tiers"].get(sole_tier) or "").strip()
+                target_model = sole_model if (sole_model and sole_model in pool_models) else avail[0]["model"]
+                chosen_task = sole_tier
+                chosen_path = "auto_tier_skipped"
+                note = f"Skipped classifier (<=1 distinct tier model) -> {target_model}"
             else:
-                target_model = avail[0]["model"]
-                if mapped:
-                    note += f"; mapped model {mapped!r} not in active pool, using {target_model}"
+                # Build the strict closed label set: only mapped tiers + active custom rule labels.
+                tier_choices = mapped_tiers if len(distinct_models) > 1 else (mapped_tiers[:1] or ["standard"])
+                allowed_labels = list(custom_rule_tasks) + [t for t in tier_choices if t not in custom_rule_tasks]
+
+                cached = get_cached_tier(profile, conversation_id)
+                if cached and cached in allowed_labels:
+                    label = cached
+                    chosen_path = "auto_tier_cached"
+                    note = f"Turn-1 cached label={label}"
+                else:
+                    res = classify_effort(
+                        sig["intent_text"], config, engine=engine, allowed_labels=allowed_labels
+                    )
+                    if res.tier and res.tier in allowed_labels:
+                        label = res.tier
+                        set_cached_tier(profile, conversation_id, label)
+                        chosen_path = "auto_tier"
+                        note = f"Classified label={label} via {res.provider}/{res.model} ({res.latency_ms}ms)"
+                    else:
+                        label = "standard" if "standard" in mapped_tiers else (mapped_tiers[0] if mapped_tiers else "standard")
+                        chosen_path = "auto_tier_fallback"
+                        note = f"Classifier fallback -> {label} ({res.error})"
+
+                chosen_task = label
+                if label in custom_rule_tasks:
+                    # Evaluate block/prefer rules for the matched custom intent label.
+                    avail_after, rule_blocks, _, _ = router._apply_blocks(avail, label, profile, config)
+                    if avail_after:
+                        avail = avail_after
+                    fired_desc.extend(f["action"] for f in rule_blocks)
+                    r_model, r_prov, r_prefer = router._resolve_prefer(avail, label, profile, config)
+                    if r_prefer:
+                        fired_prefer = list(fired_prefer) + list(r_prefer)
+                        fired_desc.extend(f["action"] for f in r_prefer)
+                    if r_model:
+                        target_model = r_model
+                        preferred_provider = r_prov
+                        note += f"; matched rule ({label}) -> {target_model}"
+
+                if target_model is None:
+                    fallback_tier = label if label in TIERS else ("standard" if "standard" in mapped_tiers else (mapped_tiers[0] if mapped_tiers else "standard"))
+                    mapped = (scfg["tiers"].get(fallback_tier) or scfg["tiers"].get("standard") or "").strip()
+                    pool_models = {s.get("model") for s in avail}
+                    if mapped and mapped in pool_models:
+                        target_model = mapped
+                    else:
+                        target_model = avail[0]["model"]
+                        if mapped:
+                            note += f"; mapped model {mapped!r} not in active pool, using {target_model}"
         else:
             # smart_provider: keep step #1's model, optimize which healthy provider serves it.
             target_model = avail[0]["model"]

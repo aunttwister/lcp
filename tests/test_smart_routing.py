@@ -165,3 +165,107 @@ def test_ui_renders_settings_classifier_and_profile_3_modes(tmp_path):
     assert "Auto Tier" in profile_html
     assert "scTierTrivial" in profile_html
     assert "scTierComplex" in profile_html
+
+
+def test_closed_set_prompt_and_parser_reject_undefined_labels(tmp_path):
+    cfg, _ = _make_config(tmp_path)
+    sr.set_classifier_config(cfg, "deepseek", "deepseek-v4-flash", timeout_ms=1500)
+
+    # Prompt only lists the supplied closed set
+    prompt = sr._build_effort_prompt("Write a SQL join", allowed_labels=["sql", "trivial", "complex"])
+    assert "sql, trivial, complex" in prompt
+    assert "- standard:" not in prompt
+
+    # Parser strictly enforces the closed set
+    assert sr._parse_tier_from_content("sql", ["sql", "trivial", "complex"]) == "sql"
+    assert sr._parse_tier_from_content("standard", ["sql", "trivial", "complex"]) is None
+    assert sr._parse_tier_from_content("poetry", ["sql", "trivial", "complex"]) is None
+
+    # Classifier call passes only allowed_labels and fails open if model hallucinates outside them
+    hallucinated = '{"choices":[{"message":{"content":"poetry"}}]}'
+    with patch("src.api.smart_routing._post_chat_completions", return_value=(200, hallucinated)) as mock_post, \
+         patch("src.server.endpoints._validate_api_base_destination", return_value=None):
+        res = sr.classify_effort("Hello", cfg, allowed_labels=["trivial", "complex"])
+        assert res.tier is None
+        assert "unrecognized label" in res.error
+        sent_msg = mock_post.call_args[0][1]["messages"][0]["content"]
+        assert "trivial, complex" in sent_msg
+        assert "- standard:" not in sent_msg
+
+
+def test_auto_tier_skips_classifier_when_single_distinct_model_mapped(tmp_path):
+    sr.clear_tier_cache()
+    cfg, _ = _make_config(tmp_path)
+    sr.set_classifier_config(cfg, "deepseek", "deepseek-v4-flash", timeout_ms=1500)
+    sr.set_profile_smart_config(
+        cfg, "l2", "auto_tier",
+        tiers={"trivial": "deepseek-v4-pro", "standard": "deepseek-v4-pro", "complex": "deepseek-v4-pro"},
+    )
+    chain = [
+        {"provider": "opencode", "model": "deepseek-v4-pro"},
+        {"provider": "deepseek", "model": "deepseek-v4-flash"},
+    ]
+    router = MagicMock()
+    router._provider_available.return_value = True
+    router._rules.return_value = []
+    router._apply_blocks.side_effect = lambda c, *a, **k: (c, [], set(), set())
+    router._resolve_prefer.return_value = (None, None, [])
+    router._decision_base.return_value = {}
+    router._build_chain_for_model.side_effect = lambda avail, target, pref, prof, c, task="": (
+        [s for s in avail if s["model"] == target] + [s for s in avail if s["model"] != target]
+    )
+
+    with patch("src.api.smart_routing.classify_effort") as mock_clf:
+        handled, res = sr.resolve_smart_chain(
+            router, chain, [{"role": "user", "content": "hi"}], None, "l2", cfg
+        )
+        assert handled is True
+        assert res[0]["model"] == "deepseek-v4-pro"
+        mock_clf.assert_not_called()
+
+
+def test_auto_tier_restricts_to_mapped_tiers_and_custom_rule_labels(tmp_path):
+    sr.clear_tier_cache()
+    cfg, _ = _make_config(tmp_path)
+    sr.set_classifier_config(cfg, "deepseek", "deepseek-v4-flash", timeout_ms=1500)
+    # Only trivial & complex mapped (standard left blank)
+    sr.set_profile_smart_config(
+        cfg, "l2", "auto_tier",
+        tiers={"trivial": "deepseek-v4-flash", "standard": "", "complex": "deepseek-v4-pro"},
+    )
+    chain = [
+        {"provider": "opencode", "model": "deepseek-v4-pro"},
+        {"provider": "deepseek", "model": "deepseek-v4-flash"},
+    ]
+    sql_rule = {"task": "sql", "profile": "l2", "action": "prefer",
+                "provider": "deepseek", "model": "deepseek-v4-flash"}
+
+    router = MagicMock()
+    router._provider_available.return_value = True
+    router._rules.return_value = [sql_rule]
+    router._apply_blocks.side_effect = lambda c, *a, **k: (c, [], set(), set())
+    router._resolve_prefer.side_effect = lambda avail, task, prof, c: (
+        ("deepseek-v4-flash", "deepseek", [sql_rule]) if task == "sql" else (None, None, [])
+    )
+    router._decision_base.return_value = {}
+    router._build_chain_for_model.side_effect = lambda avail, target, pref, prof, c, task="": (
+        [s for s in avail if s["model"] == target and (not pref or s["provider"] == pref)]
+        + [s for s in avail if not (s["model"] == target and (not pref or s["provider"] == pref))]
+    )
+
+    captured_allowed = {}
+
+    def _fake_classify(text, config, engine=None, allowed_labels=None, **kw):
+        captured_allowed["labels"] = list(allowed_labels or [])
+        return sr.EffortResult(tier="sql", latency_ms=42, provider="deepseek", model="deepseek-v4-flash")
+
+    with patch("src.api.smart_routing.classify_effort", side_effect=_fake_classify):
+        handled, res = sr.resolve_smart_chain(
+            router, chain, [{"role": "user", "content": "optimize this postgres query"}],
+            None, "l2", cfg, conversation_id="conv-sql-1",
+        )
+        assert handled is True
+        # Classifier was strictly restricted to ['sql', 'trivial', 'complex'] (no unmapped 'standard'!)
+        assert captured_allowed["labels"] == ["sql", "trivial", "complex"]
+        assert res[0]["provider"] == "deepseek"
+        assert res[0]["model"] == "deepseek-v4-flash"
