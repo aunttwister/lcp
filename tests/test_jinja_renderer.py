@@ -127,7 +127,7 @@ class TestRenderPage:
     def test_active_page_defaults_empty(self, mock_config):
         from src.ui.render import render_page
         # No active_page kwarg → sidebar won't have active class
-        html = render_page("pages/usage.html", mock_config)
+        html = render_page("pages/spend.html", mock_config, tab="usage")
         # Still renders fine, just no class="active"
         assert "<!DOCTYPE html>" in html
 
@@ -167,7 +167,7 @@ class TestPageRenderers:
         from src.ui.pages import render_providers_page
         html = render_providers_page(mock_config)
         assert "<!DOCTYPE html>" in html
-        assert "Providers — LCP" in html
+        assert "Providers" in html and "LCP" in html
         assert "deepseek" in html
 
     def test_render_profiles_page(self, mock_config):
@@ -214,7 +214,7 @@ class TestPageRenderers:
         from src.ui.pages import render_usage_page
         html = render_usage_page(mock_config)
         assert "<!DOCTYPE html>" in html
-        assert "Usage — LCP" in html
+        assert "Spend" in html and "LCP" in html
         # Usage page loads Chart.js
         assert "chart.js" in html.lower()
         # Command Code credentials card (cookie input) renders in the Usage tab

@@ -1,0 +1,61 @@
+{% if tab == 'alerts' %}
+<details class="card threshold-panel" id="thresholdPanel">
+  <summary>Credit and allowance thresholds <span class="sub" id="thresholdSummary">per provider — floors the provider watch applies</span></summary>
+  <div class="threshold-body">
+    <p class="subtitle" style="margin-top:0.25rem">
+      Each provider is checked on the windows its own cost plugin reports. The provider watch
+      (cron, every 30 minutes) reads these floors, so a change here is what it fires on at its
+      next pass. A balance is bad when it falls <strong>below</strong> its floor; an allowance is bad
+      when it goes <strong>above</strong> it.
+    </p>
+    <div class="threshold-toolbar">
+      <button class="btn-sm" id="thresholdSave" onclick="saveThresholds()">Save thresholds</button>
+      <button class="btn-sm" onclick="resetThresholdInputs()">Revert edits</button>
+      <span class="threshold-status" id="thresholdStatus"></span>
+    </div>
+    <div id="thresholdGroups"><p class="threshold-status">Loading…</p></div>
+  </div>
+</details>
+
+<div class="alerts-toolbar" id="alertToolbar">
+  <div class="segmented">
+    <button class="active" data-severity="all" onclick="setSeverity('all', this)">All</button>
+    <button data-severity="info" onclick="setSeverity('info', this)">Info</button>
+    <button data-severity="warning" onclick="setSeverity('warning', this)">Warning</button>
+    <button data-severity="critical" onclick="setSeverity('critical', this)">Critical</button>
+  </div>
+
+  <div class="segmented">
+    <button class="active" data-status="all" onclick="setStatus('all', this)">All</button>
+    <button data-status="firing" onclick="setStatus('firing', this)">Active <span class="active-count" id="activeBadge">0</span></button>
+    <button data-status="resolved" onclick="setStatus('resolved', this)">Resolved</button>
+  </div>
+
+  <div class="segmented">
+    <button class="active" data-rule="all" onclick="setRule('all', this)">All Rules</button>
+    <button data-rule="budget_breach" onclick="setRule('budget_breach', this)">Budget</button>
+    <button data-rule="provider_dead" onclick="setRule('provider_dead', this)">Provider</button>
+    <button data-rule="circuit_breaker_trip" onclick="setRule('circuit_breaker_trip', this)">Breaker</button>
+    <button data-rule="error_spike" onclick="setRule('error_spike', this)">Spike</button>
+  </div>
+
+  <span style="flex:1"></span>
+  <button class="btn-sm" id="refreshBtn" onclick="loadAlerts()">Refresh</button>
+  <span class="muted" id="alertCount" style="font-size:0.75rem;margin-left:0.5rem;"></span>
+</div>
+
+<div class="table-wrap" style="overflow-x:auto">
+<table class="alerts-table">
+<caption class="sr-only">Alerts: one row per triggered alert, newest first.</caption>
+<thead>
+<tr>
+  <th scope="col">Time</th><th scope="col">Severity</th><th scope="col">Rule</th><th scope="col">Title</th>
+  <th scope="col">Status</th><th scope="col">Acknowledged</th><th scope="col"><span class="sr-only">Actions</span></th>
+</tr>
+</thead>
+<tbody id="alertBody" aria-busy="true">
+<tr><td colspan="7" class="empty-state"><h3>Loading…</h3></td></tr>
+</tbody>
+</table>
+</div>
+{% endif %}

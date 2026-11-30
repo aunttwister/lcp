@@ -2,7 +2,7 @@
     Do not edit the block boundaries: this partial is included by a merged page
     (activity) inside a tab guard for the tab 'logs'. -#}
 
-{% if tab == 'logs' %}
+{% if tab in ('logs', 'requests', 'decisions') %}
 <script src="/static/js/logtable.js?v={{ cache_buster }}"></script>
 <script>
 /* ── The four log mounts ────────────────────────────────────────────────────
@@ -67,7 +67,7 @@
         }},
         {key: 'conversation_id', label: 'Conversation', cell: function (r) {
           if (!r.conversation_id) return '—';
-          return '<a class="mono muted" href="/activity?tab=logs&amp;view=conversations&amp;qid=' +
+          return '<a class="mono muted" href="/traffic?tab=conversations&amp;q=' +
             encodeURIComponent(r.conversation_id) + '">' +
             esc(String(r.conversation_id).slice(0, 10)) + '…</a>';
         }}

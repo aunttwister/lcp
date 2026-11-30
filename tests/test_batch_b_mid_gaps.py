@@ -70,6 +70,7 @@ class _Row:
 
 # ── lancedb_backend: error/edge branches ────────────────────────────────────
 
+@pytest.mark.skipif(__import__("importlib").util.find_spec("lancedb") is None, reason="optional lancedb not installed")
 class TestLanceDBErrorBranches:
     @pytest.fixture
     def be(self, tmp_path):
@@ -316,91 +317,6 @@ class TestConfigGaps:
 
 # ── task_classifier: centroid/probe/classify branches ────────────────────────
 
-class TestTaskClassifierGaps:
-    def test_normalize(self):
-        from src.api.task_classifier import _normalize
-        assert _normalize("  MiXeD ") == "mixed"
-        assert _normalize(None) == ""
-
-    def test_centroids_empty_exemplars_skipped(self):
-        import src.api.task_classifier as tc
-        calls = []
-
-        def embed(texts):
-            calls.append(texts)
-            return [[1.0, 0.0] for _ in texts]
-        with patch.dict(tc.TASK_EXEMPLARS, {"empty_task": []}):
-            c = tc.SemanticClassifier(embed=embed)
-            c._build_centroids()
-        assert "empty_task" not in c._centroids
-
-    def test_centroids_embed_exception_skips_task(self):
-        import src.api.task_classifier as tc
-        seen = []
-
-        def embed(texts):
-            seen.append(texts[0])
-            if len(seen) == 1:
-                raise RuntimeError("hub down")
-            return [[1.0, 0.0] for _ in texts]
-        c = tc.SemanticClassifier(embed=embed)
-        c._build_centroids()  # first task raises → continue (169-170)
-        assert c._centroids
-
-    def test_centroids_empty_vectors_skipped(self):
-        import src.api.task_classifier as tc
-        c = tc.SemanticClassifier(embed=lambda texts: [])
-        c._build_centroids()  # not vectors → continue (172)
-        assert c._centroids == {}
-        assert c.top_scores("anything", 3) == []  # 197
-        assert c.classify("anything") is None     # 220
-
-    def test_centroids_zero_dim_skipped(self):
-        import src.api.task_classifier as tc
-        c = tc.SemanticClassifier(embed=lambda texts: [[]])
-        c._build_centroids()  # dim == 0 → continue (175)
-        assert c._centroids == {}
-
-    def test_top_scores_embed_failure(self):
-        import src.api.task_classifier as tc
-
-        def embed(texts):
-            if len(texts) == 1 and texts[0] == "QUERY":
-                raise RuntimeError("embed exploded")
-            return [[1.0, 0.0]]
-        c = tc.SemanticClassifier(embed=embed)
-        c._build_centroids()
-        assert c.top_scores("QUERY", 3) == []  # 200-201
-
-    def test_classify_empty_scores(self):
-        import src.api.task_classifier as tc
-        c = tc.SemanticClassifier(embed=lambda texts: [[1.0, 0.0]])
-        c._build_centroids()
-        c.top_scores = lambda *a, **k: []  # scores empty → None (223)
-        assert c.classify("anything") is None
-
-    def test_probe_embed_variants(self):
-        from src.api.task_classifier import _probe_embed
-        assert _probe_embed(None) is False            # 242
-        assert _probe_embed(lambda t: (_ for _ in ()).throw(RuntimeError("x"))) is False
-        assert _probe_embed(lambda t: [[]]) is False  # 249 — empty vector
-
-    def test_classifier_build_failure(self):
-        import src.api.task_classifier as tc
-        tc.invalidate_semantic_classifier()
-        with patch("src.api.config.get_config", side_effect=RuntimeError("cfg gone")):
-            assert tc.get_semantic_classifier() is None  # except → None (315-317)
-        tc.invalidate_semantic_classifier()
-
-    def test_classifier_probe_no_signal(self):
-        import src.api.task_classifier as tc
-        tc.invalidate_semantic_classifier()
-        cfg = MagicMock()
-        cfg.plugins = {"router": {"enabled": True}}
-        with patch("src.api.config.get_config", return_value=cfg), \
-             patch.object(tc, "_probe_embed", return_value=False):
-            assert tc.get_semantic_classifier() is None
-        tc.invalidate_semantic_classifier()
 
 
 # ── main.py: boot fallbacks + __main__ guard ─────────────────────────────────
@@ -503,6 +419,7 @@ class TestMemoryHarnessGaps:
 
 # ── memory/__init__.py + embeddings.py ───────────────────────────────────────
 
+@pytest.mark.skipif(__import__("importlib").util.find_spec("lancedb") is None, reason="optional lancedb not installed")
 class TestMemoryInitGaps:
     def test_cost_db_read_failure(self, monkeypatch, tmp_path):
         import src.api.memory as mem
@@ -577,36 +494,3 @@ class TestFacadeResolveExceptions:
 
 # ── seed_capabilities: releases + priority + __main__ ────────────────────────
 
-class TestSeedCapabilitiesGaps:
-    def test_effective_releases_pinned_and_max(self):
-        from src.api.seed_capabilities import effective_releases
-        rows = [
-            _Row("model-a", "coding", 0.5, "livebench", "2026-06-25"),
-            _Row("model-a", "coding", 0.6, "livebench", "2026-08-13"),
-        ]
-        registry = {"ModelA": {"benchmark_key": "model-a",
-                               "active_release": "2026-06-25"}}
-        out = effective_releases(rows, registry)
-        assert out["model-a"] == "2026-06-25"  # pinned
-        out2 = effective_releases(rows, {})     # no pin → max
-        assert out2["model-a"] == "2026-08-13"
-
-    def test_matrix_source_priority_skip(self, tmp_path):
-        from src.api.seed_capabilities import load_capability_matrix
-        from src.api.models import get_engine, Base, ModelCapability
-        db = str(tmp_path / "caps.db")
-        engine = get_engine(db)
-        Base.metadata.create_all(engine)
-        from src.api.models import get_session
-        with get_session(engine) as s:
-            s.add(ModelCapability(model="m1", task_type="coding", score=0.9,
-                                 source="gateway_yaml"))
-            s.add(ModelCapability(model="m1", task_type="coding", score=0.4,
-                                 source="livebench"))
-            s.commit()
-        engine.dispose()
-        matrix = load_capability_matrix(db)
-        assert matrix["coding"]["m1"] == 0.9  # higher-priority source wins (418)
-
-    def test_entry_guard(self):
-        _exec_module_guards("src.api.seed_capabilities")

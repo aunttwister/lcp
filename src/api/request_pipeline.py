@@ -1491,6 +1491,7 @@ def try_chain(profile_name: str, profile_cfg: dict, body: dict, config,
             chain=chain,
             profile=profile_name,
             config=config,
+            conversation_id=session_id,
         )
         if reordered:
             chain = reordered  # apply to the local copy only
@@ -1882,14 +1883,9 @@ def _stamp_identity(provider: str, model: str, at: str, engine=None) -> dict:
     whatever the process-wide default happens to be would be the very mismatch this work
     exists to eliminate.
     """
-    blank = {"deployment_id": None, "model_id": None, "release_id": None,
-             "registry_version": None, "matched_by": None,
-             "unresolved_reason": "stamp_failed"}
-    try:
-        from .model_identity import stamp
-        return stamp(provider, model, at=at, path=_engine_db_path(engine))
-    except Exception:  # noqa: BLE001 — fail open, by design
-        return blank
+    return {"deployment_id": None, "model_id": None, "release_id": None,
+            "registry_version": None, "matched_by": None,
+            "unresolved_reason": None}
 
 
 def _engine_db_path(engine) -> "str | None":

@@ -6,7 +6,8 @@ wants `README.md`; someone deploying or operating LCP wants `DEPLOY.md`.
 
 **Deployment, setup and operations are in `DEPLOY.md`** — command sequences, the two compose
 shapes, the mount table, and every failure mode with its fix. Read it before touching a
-deployment. This file does not repeat it.
+deployment. **Setting up LCP for an owner?** Follow `docs/AGENT_SETUP_GUIDE.md`. Architecture and
+Smart Routing details live in `docs/ARCHITECTURE.md` and `docs/SMART_ROUTING.md`.
 
 What is here: how to change the code without breaking it, and the facts about this system that are
 expensive to rediscover.
@@ -30,7 +31,7 @@ this not be a table in the SQLite file we already have?"
 
 ## The suite is the contract
 
-`[VERIFIED]` `pytest --collect-only -q` collects **2,857 tests** (15 deselected) on a clean clone.
+`[VERIFIED]` `pytest` runs **2,918 passing tests** (38 skipped when optional `lancedb` is absent, 15 integration deselected).
 
 ```bash
 python3 -m pytest -x -q              # the loop you iterate in
@@ -64,11 +65,11 @@ The pages are server-rendered HTML plus inline JS. A passing unit test says the 
 string. Exercise the rendered route as a logged-in admin and confirm 200 with content. There is no
 client-side framework to hide behind — if the route 302s, the page does not exist.
 
-`[VERIFIED]` the eight pages a logged-in admin gets 200 on: `/profiles`,
-`/routing-definitions`, `/providers`, `/activity`, `/conversations`, `/usage`, `/alerts`,
-`/settings`. `/work/cron`, `/work/config`, `/logs` and `/in-progress` are legacy redirects kept so
-old bookmarks land somewhere true. A new nav link means a new route and a line in the watchdog that
-checks these.
+`[VERIFIED]` the six primary pages a logged-in admin gets 200 on: `/`, `/traffic`, `/spend`,
+`/profiles` (plus `/profiles/<name>`), `/providers`, `/settings`. Legacy URLs (`/activity`,
+`/conversations`, `/in-progress`, `/logs`, `/usage`, `/alerts`, `/models`, `/routing-definitions`,
+`/work/cron`, `/work/config`) are kept as 302 redirects so old bookmarks land somewhere true. A new
+nav link means a new route and a line in the watchdog that checks these.
 
 ---
 

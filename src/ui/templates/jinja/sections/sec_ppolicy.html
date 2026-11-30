@@ -1,0 +1,95 @@
+{% if tab == 'policy' %}
+<div id="profilePolicy" data-profile="{{ profile.name }}">
+  {% if not profile.configured %}
+  <div class="empty">Policy and budget controls apply to gateway profiles.</div>
+  {% else %}
+
+  <div class="sc-grid">
+    {# ── 1. Access & Metadata ── #}
+    <div class="sc-card">
+      <div class="sc-card-head">
+        <h3 class="sc-card-title">Profile Settings &amp; Access</h3>
+        <span class="sc-pill {% if profile_config.auth_required %}accent{% endif %}" id="polAuthPill">
+          {% if profile_config.auth_required %}API key required{% else %}Open (no key){% endif %}
+        </span>
+      </div>
+      <p class="sc-help">
+        Endpoint path: <code class="mono">/{{ profile.name }}/v1/chat/completions</code>
+      </p>
+      <div class="sc-field" style="margin-bottom:0.85rem">
+        <label for="polDesc">Short description</label>
+        <input id="polDesc" type="text" maxlength="120" value="{{ profile_config.description }}" placeholder="What this profile is used for">
+      </div>
+      <div style="margin-bottom:0.9rem">
+        <label class="toggle">
+          <input type="checkbox" id="polAuthReq" {% if profile_config.auth_required %}checked{% endif %}>
+          <span class="toggle-track" aria-hidden="true"></span>
+          <span class="toggle-label">Require a virtual API key to call this profile</span>
+        </label>
+      </div>
+      <div class="sc-form-row">
+        <button type="button" class="btn-sm btn-primary" onclick="polSaveMeta()">Save settings</button>
+        <span class="muted" id="polMetaStatus" style="font-size:0.76rem" role="status" aria-live="polite"></span>
+      </div>
+    </div>
+
+    {# ── 2. Monthly Budget ── #}
+    <div class="sc-card">
+      <div class="sc-card-head">
+        <h3 class="sc-card-title">Monthly Budget</h3>
+        <span class="sc-pill" id="polBudgetPill">Loading…</span>
+      </div>
+      <p class="sc-help">
+        Set a USD cap for <b>{{ profile.name }}</b>. Choose <b>Block (429)</b> to enforce a hard stop before forwarding upstream.
+      </p>
+      <div class="sc-form-grid">
+        <div class="sc-field">
+          <label for="polBgtAmt">Monthly cap (USD, 0 = unlimited)</label>
+          <input id="polBgtAmt" type="number" min="0" step="0.50" placeholder="0 = unlimited">
+        </div>
+        <div class="sc-field">
+          <label for="polBgtAct">On breach</label>
+          <select id="polBgtAct">
+            <option value="log">Log &amp; Alert</option>
+            <option value="block">Block (429)</option>
+          </select>
+        </div>
+        <div class="sc-field">
+          <label for="polBgtThr">Alert thresholds (%)</label>
+          <input id="polBgtThr" type="text" placeholder="50,80,90">
+        </div>
+      </div>
+      <div class="sc-form-row">
+        <button type="button" class="btn-sm btn-primary" onclick="polSaveBudget()">Save budget</button>
+        <span class="muted" id="polBgtStatus" style="font-size:0.76rem" role="status" aria-live="polite"></span>
+      </div>
+    </div>
+  </div>
+
+  {# ── 3. Tool Firewall ── #}
+  <div class="sc-card">
+    <div class="sc-card-head">
+      <h3 class="sc-card-title">Tool Firewall (Blocked Tools)</h3>
+      <span class="sc-pill" id="polToolsCount">{{ profile_config.forbidden_tools | length }} blocked</span>
+    </div>
+    <p class="sc-help">
+      Tools listed below are stripped from every request on the gateway path before reaching any model provider.
+    </p>
+    <div class="sc-chip-list" id="polToolsList"></div>
+    <div class="sc-form-row" style="margin-bottom:0.75rem">
+      <input id="polNewTool" type="text" placeholder="e.g. write_file, terminal, cronjob" style="min-width:16rem"
+             onkeydown="if(event.key==='Enter'){event.preventDefault();polAddTool();}">
+      <button type="button" class="btn-sm btn-primary" onclick="polAddTool()">+ Block tool</button>
+      <span class="muted" id="polToolStatus" style="font-size:0.76rem" role="status" aria-live="polite"></span>
+    </div>
+    <div class="sc-form-row" style="font-size:0.74rem;color:hsl(var(--muted-foreground))">
+      <span>Quick add:</span>
+      {% for qt in ['write_file', 'patch', 'terminal', 'execute_code', 'cronjob', 'delete_file'] %}
+      <button type="button" class="btn-sm" onclick="polQuickTool('{{ qt }}')">+ {{ qt }}</button>
+      {% endfor %}
+    </div>
+  </div>
+
+  {% endif %}
+</div>
+{% endif %}

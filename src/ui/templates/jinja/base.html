@@ -5,8 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{% block title %}LCP{% endblock %}</title>
 <meta name="description" content="LCP control plane — manage profiles, model chains, provider routing, conversations and spend.">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f1115'/%3E%3Ctext x='16' y='23' font-family='ui-monospace,monospace' font-size='18' font-weight='700' fill='%2360a5fa' text-anchor='middle'%3EL%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f1115'/%3E%3Ctext x='16' y='23' font-family='ui-monospace,monospace' font-size='18' font-weight='700' fill='%233A6BE8' text-anchor='middle'%3EL%3C/text%3E%3C/svg%3E">
+<link rel="preload" href="/static/fonts/geist-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/static/fonts/geist-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/dashboard.css?v={{ cache_buster }}">
+<link rel="stylesheet" href="/static/theme.css?v={{ cache_buster }}">
 {% block head_extra %}{% endblock %}
 </head>
 <body>
@@ -20,58 +23,47 @@
 {% include "_sidebar.html" %}
 {% endblock %}
 <div class="sidebar-overlay" id="sidebarOverlay" onclick="closeSidebar()"></div>
-<button class="sidebar-toggle" id="sidebarToggle" onclick="toggleSidebar()" title="Toggle sidebar"
-        aria-label="Toggle navigation" aria-expanded="true" aria-controls="sidebar">☰</button>
-<main class="main-content" id="main-content" tabindex="-1">
-  <!-- Global top-right widget: latest active provider + usage/credits.
-       NOT rendered on the Overview homepage (operator, 2026-11-07): the whole
-       widget is a usage surface — the provider/token pill AND the credits bar —
-       and the homepage already leads with the Usage Value card. (Models used to
-       be excluded here too — it was a leaderboard; that page is gone, 2026-11-25,
-       and Providers keeps the widget.) The header-status.js readers all
-       null-check, so omitting the block is the whole fix. -->
-  {% if active_page not in ('home',) %}
-  <div class="header-plugin-badge global" id="pluginHeaderBadge" title="">
-    <div class="hp-head-row">
-      <span class="header-plugin-dot" id="pluginHeaderDot"></span>
-      <span class="header-plugin-text" id="pluginHeaderText">…</span>
-    </div>
-    <div class="hp-usage" id="hpUsage" style="display:none">
-      <div class="hp-usage-track">
-        <div class="hp-usage-fill" id="hpUsageFill"></div>
-      </div>
-      <span class="hp-usage-label" id="hpUsageLabel"></span>
-      <div class="hp-usage-popover" id="hpUsagePopover"></div>
-    </div>
+
+<header class="topbar">
+  <div class="topbar-left">
+    <button class="sidebar-toggle" id="sidebarToggle" onclick="toggleSidebar()" title="Toggle sidebar"
+            aria-label="Toggle navigation" aria-expanded="true" aria-controls="sidebar">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+    </button>
+    {% block breadcrumbs %}
+    {% if crumbs %}
+    <nav class="breadcrumbs" aria-label="Breadcrumb">
+      {% for c in crumbs %}{% if c.href %}<a href="{{ c.href }}">{{ c.label }}</a><span class="crumb-sep" aria-hidden="true">›</span>{% else %}<span class="crumb-current" aria-current="page">{{ c.label }}</span>{% endif %}{% endfor %}
+    </nav>
+    {% else %}
+    <nav class="breadcrumbs" aria-label="Breadcrumb">
+      <span class="crumb-current" aria-current="page">Overview</span>
+    </nav>
+    {% endif %}
+    {% endblock %}
   </div>
-  {% endif %}
-  {# Breadcrumbs: the nav entry, then the level-2 page, then the tab. Pages pass a
-     `crumbs` list of {label, href}; the last entry is the current location and
-     carries no href. Three levels is where a location stops being obvious from
-     the nav highlight alone — which is exactly where this became necessary. #}
-  {% block breadcrumbs %}
-  {% if crumbs %}
-  <nav class="breadcrumbs" aria-label="Breadcrumb">
-    {% for c in crumbs %}{% if c.href %}<a href="{{ c.href }}">{{ c.label }}</a><span class="crumb-sep" aria-hidden="true">›</span>{% else %}<span class="crumb-current" aria-current="page">{{ c.label }}</span>{% endif %}{% endfor %}
-  </nav>
-  {% endif %}
-  {% endblock %}
+  <div class="topbar-right">
+    <a href="/providers?tab=health" class="gw-status-pill" id="gwStatusPill" title="Live gateway health and in-flight streams">
+      <span class="gw-dot" id="gwStatusDot"></span>
+      <span id="gwStatusHealth">Gateway</span>
+      <span class="gw-status-sep gw-status-extra">·</span>
+      <span class="gw-status-live gw-status-extra" id="gwStatusLive">0 active</span>
+    </a>
+  </div>
+</header>
+
+<main class="main-content" id="main-content" tabindex="-1">
   {% block content %}{% endblock %}
 </main>
 
 <script>
 var monthly = {{ monthly_json | safe }};
 var configuredProviders = {{ configured_providers_json | default('[]') | safe }};
-// Vendor FAMILY per provider name (declared `type`, else inferred server-side).
-// Panels branch on this, never on the literal name: `commandcode2` is a second
-// account of commandcode, `local-zgx` and `local-sparks` are the same kind of box.
 var providerTypes = {{ provider_types_json | default('{}') | safe }};
 function providerTypeOf(key) {
   var t = (providerTypes || {})[key];
   return t == null ? '' : String(t);
 }
-// Display name for a provider key (internal ids stay stable; only the label
-// shown to users changes). e.g. llamacpp -> "Local LLM".
 function providerDisplayName(key) {
   if (key === 'llamacpp') return 'Local LLM';
   return key;
@@ -81,7 +73,7 @@ function providerTypeLabel(t) {
   if (t === 'opencode') return 'OpenCode';
   if (t === 'deepseek') return 'DeepSeek';
   if (t === 'local') return 'Local engine';
-  return 'Unclassified';
+  return 'Standard';
 }
 </script>
 {% block base_scripts %}

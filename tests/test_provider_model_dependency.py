@@ -46,25 +46,12 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from tests._model_names_fixtures import (  # noqa: E402
-    add_name,
-    add_model,
-    add_source,
-    mi_schema,
-    provider_mappings,
-)
-
-
 @pytest.fixture()
 def temp_db(tmp_path):
-    """A DB carrying BOTH the ORM tables (provider_health lives here) and the
-    model-name normalisation tables that the accessors read."""
+    """A DB carrying the ORM tables (provider_health, requests, ...)."""
     path = str(tmp_path / "t.db")
     engine = get_engine(path)
-    Base.metadata.create_all(engine)          # provider_health, requests, ...
-    con = sqlite3.connect(path)
-    mi_schema(con)                            # mi_sources / mi_model_names / ...
-    con.close()
+    Base.metadata.create_all(engine)
     yield engine
     engine.dispose()
 
@@ -112,63 +99,6 @@ class TestLoaderQuarantine:
 
 # ── registry cascade ────────────────────────────────────────────────────────
 
-class TestRegistryCascade:
-    def _seed(self, engine):
-        """`qwen3.8-flash-next` named by two non-endpoint providers (`zgx`,
-        `llamacpp`) and `deepseek-flash` named by `deepseek` + `opencode`.
-
-        In the old table this was one `model_registry` row per model with a
-        `provider_mappings_json` blob. Now it is a provider_endpoint source per
-        provider plus one `mi_model_names` row per (model, provider).
-        """
-        con = _conn(engine)
-        for slug in ("zgx", "llamacpp", "deepseek", "opencode"):
-            add_source(con, slug)                     # kind='provider_endpoint'
-        qwen = add_model(con, "qwen3.8-flash-next", benchmark_key="qwen3.8-flash-next")
-        add_name(con, qwen, "zgx", "qwen3.8-flash-next")
-        add_name(con, qwen, "llamacpp", "qwen3.8-flash-next")
-        ds = add_model(con, "deepseek-flash", benchmark_key="deepseek-flash")
-        add_name(con, ds, "deepseek", "deepseek-flash")
-        add_name(con, ds, "opencode", "deepseek-v4.1-flash")
-        con.commit()
-        con.close()
-
-    def test_strip_counts_rows_and_unserved_models(self, temp_db):
-        self._seed(temp_db)
-        # qwen keeps zgx, so removing llamacpp alone leaves it served
-        assert _strip_provider_from_registry(temp_db, "llamacpp") == (1, 0)
-        con = _conn(temp_db)
-        assert provider_mappings(con, "qwen3.8-flash-next") == {
-            "zgx": "qwen3.8-flash-next"}
-        assert "opencode" in provider_mappings(con, "deepseek-flash")
-        con.close()
-        # removing the last provider of qwen leaves it unserved, but the model survives
-        assert _strip_provider_from_registry(temp_db, "zgx") == (1, 1)
-        con = _conn(temp_db)
-        assert provider_mappings(con, "qwen3.8-flash-next") == {}
-        con.close()
-
-    def test_strip_unknown_provider_is_a_no_op(self, temp_db):
-        self._seed(temp_db)
-        assert _strip_provider_from_registry(temp_db, "nope") == (0, 0)
-
-    def test_rekey_moves_mappings_and_health(self, temp_db):
-        self._seed(temp_db)
-        with get_session(temp_db) as s:
-            s.add(ProviderHealth(provider="zgx", base_url="http://zgx/v1",
-                                 profile="l2", status="degraded",
-                                 consecutive_failures=6))
-            s.commit()
-        changed = _rekey_provider_in_registry(temp_db, "zgx", "local-sparks")
-        assert changed == 1
-        con = _conn(temp_db)
-        mappings = provider_mappings(con, "qwen3.8-flash-next")
-        assert "local-sparks" in mappings and "zgx" not in mappings
-        con.close()
-        with get_session(temp_db) as s:
-            ghost = s.query(ProviderHealth).filter_by(provider="zgx").all()
-            moved = s.query(ProviderHealth).filter_by(provider="local-sparks").all()
-            assert ghost == [] and len(moved) == 1
 
 
 # ── delete handler ──────────────────────────────────────────────────────────
@@ -239,24 +169,3 @@ class TestProviderDelete:
         assert body["profiles_emptied"] == []
         assert [s["provider"] for s in cfg.raw["profiles"]["l2"]["chain"]] == ["opencode"]
 
-    def test_delete_strips_registry_mappings(self, temp_db):
-        con = _conn(temp_db)
-        add_source(con, "deepseek")
-        add_source(con, "opencode")
-        x = add_model(con, "x", benchmark_key="x")
-        add_name(con, x, "deepseek", "x")
-        add_name(con, x, "opencode", "x")
-        con.commit()
-        con.close()
-        cfg = _cfg({"l2": {"chain": [{"provider": "deepseek", "model": "m"},
-                                     {"provider": "opencode", "model": "m"}]}})
-        h = _Handler(cfg, temp_db)
-        with _cred_none():
-            h._serve_provider_delete("deepseek")
-        status, body = h.sent[-1]
-        assert status == 200
-        assert body["registry_mappings_updated"] == 1
-        assert body["models_unserved"] == 0
-        con = _conn(temp_db)
-        assert provider_mappings(con, "x") == {"opencode": "x"}
-        con.close()

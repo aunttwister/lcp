@@ -35,7 +35,10 @@ import json
 import time
 from typing import Any, Iterable, Iterator
 
-from .model_identity import normalise_model_string
+
+def _normalise_model_string(model: str) -> str:
+    """Lowercase and strip surrounding whitespace from a model string."""
+    return str(model or "").strip().lower()
 
 __all__ = [
     "ANTHROPIC_API_VERSION",
@@ -110,7 +113,7 @@ def is_anthropic_model(model: Any) -> bool:
     """
     if not isinstance(model, str):
         return False
-    normalised = normalise_model_string(model)
+    normalised = _normalise_model_string(model)
     if not normalised:
         return False
     candidates = [normalised]

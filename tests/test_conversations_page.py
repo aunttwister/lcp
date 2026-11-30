@@ -83,7 +83,7 @@ class TestPage:
         from src.ui.pages import render_conversations_page
         fl.begin("l2", "glm-5.3-flash", "local-sparks", prompt_tokens=42, tools=3)
         html = render_conversations_page(cfg, None, {})
-        assert "<h1>Conversations</h1>" in html
+        assert "<h1>Traffic</h1>" in html
         assert "In flight" in html
         assert "Spark thermals" in html          # the history row's name
         assert 'data-cid="sess-a"' in html

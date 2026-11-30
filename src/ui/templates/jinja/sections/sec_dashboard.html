@@ -5,6 +5,15 @@
     bar), and the period selector scopes EVERY number on the page server-side. -#}
 
 {% if tab == 'overview' %}
+{% set _has_any_key = provider_has_keys.values() | select | list %}
+{% if not _has_any_key and ok_requests_fmt == '0' %}
+<div class="overview-banner">
+  <div class="overview-banner-copy">
+    <b>Ready to route traffic.</b> <span>Add an upstream provider key and point any OpenAI or Anthropic client at <code>/&lt;profile&gt;/v1/chat/completions</code>.</span>
+  </div>
+  <a class="btn btn-primary btn-sm" href="/providers">+ Configure provider</a>
+</div>
+{% endif %}
 <div class="header-row">
   <div class="period-select" role="navigation" aria-label="Time period">
     <span class="period-label">Period</span>

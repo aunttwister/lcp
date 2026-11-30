@@ -22,9 +22,8 @@ dependency, no Postgres, no Redis.
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
 - [Tests](#tests)
-- [Status](#status)
+- [Documentation](#documentation)
 - [License](#license)
-- [Deploying and operating](#deploying-and-operating)
 
 ---
 
@@ -41,71 +40,55 @@ Everything in the app is either **that**, or a view over what happened.
 
 | field | meaning |
 |---|---|
-| `pool` | the ordered `(provider, model)` steps this profile may use — the order is the static fallback order |
-| `routing` | `static` (follow the pool order) or `dynamic` (classify the request, then rank the pool) |
-| `intents` | the task labels this profile can be given; the dynamic router scores only these |
+| `chain` | the ordered `(provider, model)` steps this profile may use — the order is the static fallback order |
+| `routing` | 3-mode Smart Routing: `static`, `smart_provider` (cheapest healthy provider), or `auto_tier` (Turn-1 effort classification) |
 | `breaker` | circuit-breaker thresholds applied to this profile's own pool |
 | `permissions` | per-profile tool policy, applied on the request path |
-| `budget` / `alerts` | scoped to provider, profile and API key — on the Alerts page, not on the profile |
+| `budget` / `alerts` | per-profile and global spend caps and webhook alerts |
 | `modules` | optional components enabled for this profile |
 
 ## Pages
 
-The navigation is these eight pages. Every one of them returns 200 for a logged-in admin.
+The navigation is six entity-first pages grouped under **Observe** and **Configure**. Every one of them returns 200 for a logged-in admin.
 
 | page | what it shows |
 |---|---|
-| **Profiles** | the profiles, their provider/model pool, intents and tool policy, the API keys scoped to them |
-| **Routing definitions** | the intent taxonomy and the board decisions the dynamic router ranks against |
-| **Providers** | the providers, their type, credentials and live health |
-| **Activity** | the request / cost / token overview and every log realm |
-| **Conversations** | every captured conversation, with per-turn tokens and cost |
-| **Usage** | spend per provider, live balances, the scrape cache |
-| **Alerts** | alerts and budgets by subject (provider · profile · API key) |
-| **Settings** | estate-level switches |
+| **Overview** (`/`) | request, cost, token and latency summary across profiles |
+| **Traffic** (`/traffic`) | live in-flight streams, conversations, request logs, routing decisions, and evidence export |
+| **Spend & Alerts** (`/spend`) | provider spend, balances, scrape cache, budgets, and alerts |
+| **Profiles** (`/profiles`) | profile directory and per-profile detail (`Chain & Routing`, `Tools & Budget`, `API Keys`) |
+| **Providers** (`/providers`) | upstream endpoints & credentials, live health & failovers, and model capability flags |
+| **Settings** (`/settings`) | global Smart Routing classifier, gateway runtime settings, and conversation titling |
 
-`/models`, `/logs`, `/in-progress` and `/work/*` are legacy URLs kept as redirects so old
-bookmarks land somewhere true.
+Legacy URLs (`/activity`, `/conversations`, `/in-progress`, `/logs`, `/usage`, `/alerts`, `/models`, `/routing-definitions`, `/work/*`) are kept as 302 redirects so old bookmarks land somewhere true. A compact JSON summary is also available at `GET /api/status/bar` for desktop status bars (e.g. Quickshell / Waybar).
 
 ## How a request is handled
 
 ```
-auth -> strip tools -> cache check -> provider chain -> calculate cost -> record
+auth -> strip tools -> cache check -> smart routing -> provider chain -> calculate cost -> record
 ```
 
 ## Routing
 
-Two modes, chosen per profile.
+Three modes, chosen per profile on **Profiles → `<name>` → Chain & Routing**.
 
-- **static** — walk the profile's pool in order, falling back to the next step when a provider
-  fails.
-- **dynamic** — classify the request against the profile's declared intents, score every step of
-  the pool by declared capability, cost bias and circuit-breaker health, then apply the profile's
-  rules.
+- **Static** — walk the profile's chain in exact order, falling back on errors or timeouts.
+- **Smart Provider** — keep the chain's primary model, automatically pick the healthiest/cheapest provider serving it, and apply any deterministic prefer/block rules. Zero extra AI calls.
+- **Auto Tier** — classify request effort (`trivial` · `standard` · `complex`) once on Turn 1 using the global **Routing classifier** configured in **Settings**, cache the tier for the conversation, and route to the model mapped to that tier.
 
-A **margin gate** keeps the outcome deterministic: when the top two intents are too close to
-separate, the router does not reorder and the static order stands. Circuit-breaker state is applied
-throughout — degraded providers are probed, dead ones are skipped.
+Circuit-breaker state and context-window pre-flight checks apply throughout — degraded providers are probed, dead ones are skipped.
 
 ## Model capabilities
 
-Capability scores are **declared data**: `src/api/data/declared_capabilities.json`, seeded into the
-`model_capabilities` table, which is the matrix the router reads. There is no benchmark runner
-inside the app.
+Model flags (`supports_vision`, thinking, and `context_window`) are managed on **Providers → Model Capabilities** (`config.model_limits`) and can be verified on demand with a live vision probe.
 
 ## Optional modules
 
-The default image is lean. Modules install at runtime into `LCP_MODULES_DIR`
-(default `/opt/lcp-modules`), each in its own directory, where they survive container recreation.
+The default image is lean (zero torch/ONNX/DuckDB).
 
 | module | what it adds |
 |---|---|
-| `router` | in-process semantic task classifier (fastembed/ONNX, bge-small-en-v1.5) |
-| `memory` | per-profile semantic memory backend (LanceDB) |
-
-Build args `WITH_ROUTER=1` / `WITH_MEMORY=1` bake a module into the image instead of installing it
-at runtime. Baking `router` adds roughly 400 MB (fastembed + ONNX runtime, no torch); `memory`
-adds LanceDB.
+| `memory` | optional per-profile semantic memory backend (LanceDB), baked via `WITH_MEMORY=1` |
 
 ## Clients
 
@@ -139,6 +122,21 @@ docker compose -f docker-compose.quickstart.yml up -d
 `/health` returning `{"status": "ok", ...}` means the gateway is up. The two required values are
 not optional: without `LCP_ADMIN_TOKEN` the process refuses to start rather than serve the
 dashboard to anyone who can reach the port.
+
+**Native Python (zero Docker)** — runs directly on Linux/macOS with SQLite and creates all 14 tables automatically on first boot (~37 ms startup):
+
+```bash
+git clone https://github.com/aunttwister/simple-lcp.git
+cd simple-lcp
+python3 -m venv .venv && .venv/bin/pip install .
+
+LCP_ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
+LCP_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
+COST_DB="./data/costs.db" \
+.venv/bin/python -m src.main
+```
+
+> **Using an AI coding agent to set this up?** Point your agent at **[docs/AGENT_SETUP_GUIDE.md](docs/AGENT_SETUP_GUIDE.md)** — it contains a deterministic, security-checked installation, provisioning, client-wiring, and verification playbook.
 
 **Estate** — when there is an existing on-disk agent estate (a task tree, harness profiles, a
 cron spool) the dashboard should read. `docker-compose.yml` bind-mounts those by absolute host
@@ -346,41 +344,31 @@ Tests: `tests/test_client_disconnect_watch.py`.
 ## Tests
 
 ```bash
-python3 -m pytest                 # unit suite (the integration marker is excluded by default)
+python3 -m pytest                 # unit suite (integration marker excluded by default)
 python3 -m pytest -m integration  # tests that require a running server
+python3 scripts/config-parity.py --seed
+python3 -m alembic heads          # must print a single head (042)
 ```
 
-2,857 tests collect on a clean clone. CI runs the suite on Python 3.11 and 3.12 — see
-`.github/workflows/ci.yml`, which also runs `scripts/config-parity.py --seed` so a config that
-would break a deployment cannot pass green.
+2,918 passing tests (38 skipped when optional `lancedb` is absent, 15 integration deselected). CI runs the suite on Python 3.11 and 3.12 — see `.github/workflows/ci.yml`, which also validates seeded config with `scripts/config-parity.py --seed`.
 
-## Status
+## Documentation
 
-Early. The gateway path — auth, routing, tool policy, cost recording, streaming, failover, admin
-auth — is the part that has run in production continuously and is covered by the suite. The
-reporting surfaces around it are newer and still moving; a page that looks empty may be an empty
-estate rather than a bug, and the `Pages` table above is the current set, not a roadmap.
-
-`main` carries the LCP v0.5.0 tree plus the simplification work: the profile-first UI, per-profile
-intents with the routing margin gate, the removal of duplicated transcript blobs, and the removal
-of the in-app benchmark runner. Commit history is the record of what changed and why.
+| Document | Audience | Contents |
+|---|---|---|
+| **[DEPLOY.md](DEPLOY.md)** | Operators | Docker Quickstart, Native/systemd, Estate bind-mounts, OIDC SSO, SSRF allowlisting, pre-042 migration/backup/rollback, failure-mode table |
+| **[docs/AGENT_SETUP_GUIDE.md](docs/AGENT_SETUP_GUIDE.md)** | AI agents setting up for owners | Preflight discovery, safe secret generation, HTTP API provisioning, client wiring, verification checklist, hard security guardrails |
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Engineers | Entity model, request lifecycle, wire translation, 14-table SQLite schema, `src/server/api/` module map, security boundaries |
+| **[docs/SMART_ROUTING.md](docs/SMART_ROUTING.md)** | Operators | Deep guide to `Static`, `Smart Provider`, and `Auto Tier`, global classifier setup, Turn-1 caching, and troubleshooting |
+| **[docs/API_REFERENCE.md](docs/API_REFERENCE.md)** | Integrators | Proxy endpoints (`/<profile>/v1/...`), admin APIs, Smart Routing APIs, and `GET /api/status/bar` for Quickshell/Waybar widgets |
+| **[docs/OUTLOOK_AND_ROADMAP.md](docs/OUTLOOK_AND_ROADMAP.md)** | Maintainers & users | Positioning, distribution tracks, Linux/Omarchy desktop integration vision, and roadmap |
+| **[docs/component-runtime.md](docs/component-runtime.md)** | Contributors | Declarative topological Component Runtime contract |
+| **[AGENTS.md](AGENTS.md)** | Coding agents | Rules for modifying this repository (tests, commits, UI verification, invariants) |
+| **[CONTRIBUTING.md](CONTRIBUTING.md)** | Contributors | Dev setup, test workflow, commit style, PR checklist |
+| **[SECURITY.md](SECURITY.md)** | Security researchers | Vulnerability reporting and security boundaries |
+| **[CHANGELOG.md](CHANGELOG.md)** | Everyone | Release history and migration notes |
 
 ## License
 
-AGPL-3.0 — see [LICENSE](LICENSE). simple-lcp is a derived work of
+AGPL-3.0 — see [LICENSE](LICENSE). `simple-lcp` is a derived work of
 [LCP](https://github.com/aunttwister/lcp) by the same author.
-
-## Deploying and operating
-
-**[DEPLOY.md](DEPLOY.md)** — the deployment and operations manual. Both compose shapes and which
-one to pick, the required values and why they are required, the provider/first-request sequence,
-the SSRF allow-list for local model servers, per-instance OIDC, the mount table, Terraform /
-Kubernetes constraints, and a failure-mode table keyed by the error text you will actually see.
-
-**[AGENTS.md](AGENTS.md)** — the rules for changing this code, written for AI coding agents: the
-test contract, commit format, and how a UI change is verified. Kept at that filename because that
-is the name agents auto-read.
-
-Other docs: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md),
-[docs/DESIGN.md](docs/DESIGN.md), [docs/routing-design.md](docs/routing-design.md),
-[docs/semantic-routing.md](docs/semantic-routing.md), [CHANGELOG.md](CHANGELOG.md).

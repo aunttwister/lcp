@@ -3,9 +3,36 @@
 All notable changes to this project are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [Unreleased] — 0.6.0 (UI/UX Overhaul, Smart Routing & Backend Simplification)
 
 ### Added
+- **3-mode Smart Routing (`src/api/smart_routing.py`)** replacing legacy benchmark/LMArena/embedding routing:
+  - **Static** — strict ordered fallback chain.
+  - **Smart Provider** — keeps step #1's model, picks the healthiest & cheapest provider, and applies deterministic prefer/block rules with zero extra AI calls.
+  - **Auto Tier** — classifies Turn 1 effort (`trivial` / `standard` / `complex`) using a single global classifier configured in **Settings** (with SSRF check, live Test UI, and bounded Turn-1 per-conversation LRU cache) and routes to the model mapped per tier on the profile.
+  - Endpoints: `GET /api/routing/smart`, `POST /api/routing/smart/classifier`, `POST /api/routing/smart/test`, `POST /api/routing/smart/profile`.
+- **Entity-first 6-page UI & design system overhaul:**
+  - Consolidated navigation into **Observe** (`Overview`, `Traffic`, `Spend & Alerts`) and **Configure** (`Profiles`, `Providers`, `Settings`) with bundled Geist + Geist Mono typography, unified dark token layer (`theme.css`), and a sticky 52px topbar with live gateway health pill.
+  - Unified `Traffic` (`/traffic` — Conversations, Requests, Routing Decisions, Evidence) and `Spend & Alerts` (`/spend` — Usage, Budgets, Alerts), plus Linear-style `/settings` and 3-tab Profile Detail (`Chain & Routing`, `Tools & Budget`, `API Keys`).
+  - Preserved legacy routes (`/activity`, `/conversations`, `/in-progress`, `/logs`, `/usage`, `/alerts`, `/models`, `/routing-definitions`) as HTTP 302 redirects.
+- **Desktop status bar API:** Added `GET /api/status/bar` returning compact health, active stream count, provider summary, today's spend/requests, active alerts, and version for Quickshell / Waybar widgets.
+- **Generalized provider types (`alembic 042`):** Relaxed `provider_types` CHECK constraint from 4 hardcoded vendors to any valid lowercase slug (`openai`, `anthropic`, `deepseek`, `openrouter`, `google`, `ollama`, `vllm`, `local`, `opencode`, `commandcode`, `custom`, etc.).
+- **Clean native boot:** Added `AuditLog` ORM model and boot-time `work_conversations.ensure_schema()` + `COST_DB` fallback so zero-Docker native execution (`python -m src.main`) creates all 14 tables automatically.
+- **Publishing documentation suite:** Added `docs/ARCHITECTURE.md`, `docs/SMART_ROUTING.md`, `docs/AGENT_SETUP_GUIDE.md`, `docs/API_REFERENCE.md`, and `docs/OUTLOOK_AND_ROADMAP.md`.
+
+### Changed
+- **Modularized HTTP endpoint layer:** Split the 5,815-line `src/server/endpoints.py` monolith into 7 entity-owned modules under `src/server/api/` (`common`, `health`, `providers`, `profiles`, `spend`, `settings`, `pages`), keeping `src/server/endpoints.py` as an 84-line backward-compatible facade.
+- **Simplified `src/api/router.py`** from 2,753 lines to ~567 lines centered on Smart Routing, circuit-breaker checks, context-window pre-flight, deterministic rules, and decision persistence.
+- **Removed `duckdb`** from core `pyproject.toml` dependencies and removed `WITH_ROUTER` / `WITH_BENCH` / `git` from `Dockerfile` and Compose files.
+
+### Removed / Breaking (Migration Notes)
+- **Alembic `042` (one-way):** Drops 23 obsolete tables (`arena_*`, `model_ratings`, `rating_*`, `taxonomy_map`, `intent_taxonomies`, `mi_*`, `model_capabilities`, `routing_judgments`, `setup_state`, `users`, `teams`) and rebuilds `audit_logs` cleanly without dangling FKs. **Take an online SQLite `.backup` before upgrading from pre-`042`.**
+- Deleted 22 retired benchmark/LMArena/LiveBench/MDM/old-classifier Python modules, 24 dead templates, and 16 obsolete scripts.
+- Profiles that previously used legacy `arena` or `intent` routing safely default to `static` on cutover until `Smart Provider` or `Auto Tier` is selected in the UI.
+
+---
+
+### Earlier Unreleased (Log Tables)
 - **Shared log-table module** — one implementation of "a table of log rows",
   used by all four Logs tabs (conversations, requests, provider decisions, board
   decisions):

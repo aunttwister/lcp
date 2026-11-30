@@ -608,11 +608,18 @@ def test_conversations_css_reserves_the_panel_lane():
     assert ".detail-open" not in css
 
 
+def _conv_template_src() -> str:
+    return (
+        open("src/ui/templates/jinja/sections/sec_conversations.html", encoding="utf-8").read()
+        + "\n"
+        + open("src/ui/templates/jinja/sections/sec_conversations_script.html", encoding="utf-8").read()
+    )
+
+
 def test_conversations_panel_has_a_drag_handle():
     """File-explorer-style splitter: the resizer exists, is keyboard/pointer
     driven, clamps its width, persists it, and double-click resets."""
-    path = "src/ui/templates/jinja/pages/conversations.html"
-    html = open(path, encoding="utf-8").read()
+    html = _conv_template_src()
     assert 'id="convResizer"' in html, "no drag handle in the template"
     assert "pointerdown" in html and "pointermove" in html and "pointerup" in html
     assert "CONV_MIN_W" in html and "CONV_MAX_W" in html, "the drag is unclamped"
@@ -626,8 +633,7 @@ def test_conversations_panel_works_on_mobile():
     """Below 1100px the panel is a slide-over sheet: a backdrop exists, row
     tap opens the sheet, backdrop/Escape dismiss it, and the sheet does NOT
     auto-open on page load (covering the table would be a modal)."""
-    path = "src/ui/templates/jinja/pages/conversations.html"
-    html = open(path, encoding="utf-8").read()
+    html = _conv_template_src()
     assert 'id="convBackdrop"' in html, "no backdrop element"
     assert "CONV_DESKTOP" in html and "matchMedia" in html, "no viewport split"
     assert "convPanelHide" in html, "the sheet cannot be dismissed"
@@ -662,8 +668,7 @@ def test_conversations_transcript_is_chat_bubbles():
     """User messages render on the right (the operator's side), assistant on
     the left, and the transcript column flexes so the bubbles honour their
     side instead of a flat list."""
-    path = "src/ui/templates/jinja/pages/conversations.html"
-    html = open(path, encoding="utf-8").read()
+    html = _conv_template_src()
     assert "conv-msg-right" in html, "no right-side (user) chat class"
     assert "conv-msg-left" in html, "no left-side (assistant) chat class"
     css = open("src/ui/templates/jinja/static/dashboard.css", encoding="utf-8").read()
@@ -674,8 +679,7 @@ def test_assistant_patch_uses_a_real_diff_view():
     """A patch-shaped assistant message (---/+++ or @@) renders as a stacked
     unified-diff view — removed lines red, added lines green, hunks emphasised —
     not as a raw wall of +/- prefixes."""
-    path = "src/ui/templates/jinja/pages/conversations.html"
-    html = open(path, encoding="utf-8").read()
+    html = _conv_template_src()
     assert "looksLikeDiff" in html, "no diff detector"
     assert "renderDiff" in html, "no diff renderer"
     assert "conv-diff" in html and "conv-diff-add" in html and "conv-diff-del" in html
@@ -686,8 +690,7 @@ def test_assistant_patch_uses_a_real_diff_view():
 def test_tool_calls_render_as_compact_chips():
     """Tool calls are a dotted chip per call (name + expandable args) instead of
     a sea of text; the chip is a `details` that opens on demand."""
-    path = "src/ui/templates/jinja/pages/conversations.html"
-    html = open(path, encoding="utf-8").read()
+    html = _conv_template_src()
     assert "conv-call-chip" in html and "conv-call-sum" in html
     assert "conv-call-detail" in html, "the chip has no expandable body"
     css = open("src/ui/templates/jinja/static/dashboard.css", encoding="utf-8").read()
@@ -697,8 +700,7 @@ def test_tool_calls_render_as_compact_chips():
 def test_transcript_starts_at_the_bottom():
     """The transcript loads the TAIL (newest) and anchors at the bottom — like a
     chat — and grows upward with 'Show older', not the old top-first pager."""
-    path = "src/ui/templates/jinja/pages/conversations.html"
-    html = open(path, encoding="utf-8").read()
+    html = _conv_template_src()
     assert "rows.slice(-CONV.shown)" in html, "the transcript does not load the tail"
     assert "scroll.scrollTop = scroll.scrollHeight" in html, "the transcript is not bottom-anchored"
     assert "older" in html, "the growth direction is not reversed"
@@ -708,8 +710,7 @@ def test_conversation_detail_drops_the_usage_widget():
     """The Tokens/Cost usage figures were removed from the conversation detail
     (redundant with the third column): the audit frames the transcript with
     First/Last seen only. They stay in the HISTORY table."""
-    path = "src/ui/templates/jinja/pages/conversations.html"
-    html = open(path, encoding="utf-8").read()
+    html = _conv_template_src()
     assert "First seen" in html and "Last seen" in html
     assert "['Tokens', ipFmt(a.tokens)]" not in html, "the usage widget came back"
     assert "['Cost', ipFmt(a.cost)]" not in html, "the usage/cost cell came back"

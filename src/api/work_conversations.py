@@ -66,7 +66,7 @@ ROUTING_SORTS: Tuple[tables.SortSpec, ...] = (
 
 
 def db_path() -> str:
-    return os.environ.get("LCP_COSTS_DB", _CONV_SQLITE)
+    return os.environ.get("LCP_COSTS_DB") or os.environ.get("COST_DB") or _CONV_SQLITE
 
 
 def _connect() -> sqlite3.Connection:

@@ -1,376 +1,422 @@
 {% extends "base.html" %}
 {% block title %}Settings — LCP{% endblock %}
 
-{#
-  Estate-level switches that have no per-provider home. The Providers page owns
-  the per-provider panels; this page is for behaviour that applies to the whole
-  gateway. First tenant: CUR-329 conversation titling.
-
-  The form is deliberately plain HTML + one fetch: a toggle and a picker have no
-  reason to pull a component library, and a full page reload on save (the
-  fallback when fetch fails) is still correct.
-#}
-
 {% block content %}
 <h1>Settings</h1>
 <p class="subtitle">
-  Gateway-wide behaviour. Per-provider panels (cache TTLs, routing, keys) live
-  on the Providers and Profiles pages.
+  Gateway-wide defaults for smart routing, relay limits, usage caching, and background jobs.
 </p>
 
-<h2>Conversation titling</h2>
-<p class="muted">
-  After each served request LCP can ask the gateway's own chain head to write a
-  short title and summary for the conversation, in the background. Titles make
-  the Conversations history searchable by what it was about instead of
-  "Untitled". Titling never runs on the request path and never fails a request.
-</p>
-<p class="muted" id="titlingSummary">
-  Currently: {% if payload["titling"].enabled %}enabled{% else %}disabled{% endif %},
-  {{ payload['titling'].scope == 'all' and 're-titles everything' or 'titles untitled conversations' }}
-  every {{ payload['titling'].interval_hours }}h
-  with {{ payload['titling'].model or 'the chain head' }}.
-</p>
+<div class="set-shell">
 
-<div class="card" style="max-width:36rem">
-  <div class="settings-row">
-    <label class="toggle" for="titlingEnabled">
-      <input type="checkbox" id="titlingEnabled"{% if payload["titling"].enabled %} checked{% endif %}>
-      <span class="toggle-track" aria-hidden="true"></span>
-      <span class="toggle-label">Enable background titling</span>
-    </label>
-  </div>
-  <div class="settings-row">
-    <label for="titlingModel">Model used to title</label>
-    <select id="titlingModel">
-      {# Empty = "the default profile's chain head" — what an unset model means
-         at runtime. Only chained models are offered, because the titler sends
-         through a chain step and cannot reach a model nothing chains to. #}
-      <option value="">Default profile chain head</option>
-      {% for m in payload.models %}
-        <option value="{{ m }}"{% if payload["titling"].model == m %} selected{% endif %}>{{ m }}</option>
-      {% endfor %}
-    </select>
-  </div>
-  <div class="settings-row">
-    <label for="titlingInterval">Run automatically every</label>
-    <div class="settings-inline">
-      <input type="number" id="titlingInterval" min="1" max="168" value="{{ payload['titling'].interval_hours }}">
-      <span class="muted">hours (1&ndash;168, clamped on save)</span>
+  {# ══ 1. SMART ROUTING CLASSIFIER ══════════════════════════════════════════ #}
+  {% set sc = payload["smart_classifier"] %}
+  <section class="set-section">
+    <div class="set-aside">
+      <h2>Routing classifier</h2>
+      <p>
+        One fast, cheap model from your registered providers that classifies Turn-1 effort into <code>trivial</code>, <code>standard</code>, or <code>complex</code> for profiles using Auto Tier mode.
+      </p>
     </div>
-  </div>
-  <div class="settings-row">
-    <span class="settings-label">Scope</span>
-    <div class="settings-inline">
-      <label class="radio" for="titlingScopeUntitled">
-        <input type="radio" id="titlingScopeUntitled" name="titlingScope" value="untitled"
-          {% if payload['titling'].scope == 'untitled' %}checked{% endif %}>
-        <span>Only untitled / unsaved</span>
-      </label>
-      <label class="radio" for="titlingScopeAll">
-        <input type="radio" id="titlingScopeAll" name="titlingScope" value="all"
-          {% if payload['titling'].scope == 'all' %}checked{% endif %}>
-        <span>Re-title everything fresh</span>
-      </label>
+    <div class="set-card">
+      <div class="set-card-body">
+        <div class="set-row">
+          <div class="set-row-label">
+            <b>Active classifier</b>
+            <span>Turn-1 cached per conversation so prompt-cache hits stay intact.</span>
+          </div>
+          <span class="sc-pill {% if sc.configured %}on{% endif %}" id="scGlobalPill">
+            {% if sc.configured %}{{ sc.provider }} / {{ sc.model }}{% else %}Disabled{% endif %}
+          </span>
+        </div>
+
+        <div class="set-fields-2">
+          <div class="sc-field">
+            <label for="scClassifierModel">Model (provider / model)</label>
+            <select id="scClassifierModel">
+              <option value="">— Disabled (Auto Tier falls back to standard) —</option>
+              {% set current_val = (sc.provider ~ '::' ~ sc.model) if sc.configured else '' %}
+              {% for cm in payload["classifier_models"] %}
+              <option value="{{ cm.value }}"{% if cm.value == current_val %} selected{% endif %}>{{ cm.label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="sc-field">
+            <label for="scClassifierTimeout">Timeout (ms)</label>
+            <input id="scClassifierTimeout" type="number" min="200" max="15000" step="100" value="{{ sc.timeout_ms }}">
+          </div>
+        </div>
+      </div>
+
+      <details class="set-test-details">
+        <summary>
+          <span>Test classifier on a sample prompt</span>
+          <span class="mono muted">▸</span>
+        </summary>
+        <div class="set-test-inner">
+          <div class="sc-form-row">
+            <input id="scTestPrompt" type="text" placeholder="e.g. Design a lock-free ring buffer in Rust for multi-producer streams" style="flex:1;min-width:14rem">
+            <button type="button" class="btn btn-outline btn-sm" id="scTestBtn">Run test</button>
+          </div>
+          <div id="scTestResult" class="sc-test-result" style="display:none"></div>
+        </div>
+      </details>
+
+      <div class="set-card-foot">
+        <span class="set-foot-meta" id="scClassifierStatus" role="status" aria-live="polite">Fails open to standard on timeout or error.</span>
+        <div class="set-foot-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="scClassifierSave">Save classifier</button>
+        </div>
+      </div>
     </div>
-  </div>
-  <div class="settings-row">
-    <span class="muted" id="titlingSummaryChipWrap"><span class="badge badge-success" id="titlingSummaryChip" style="display:none">enabled</span><span class="badge badge-error" id="titlingSummaryChipOff" style="display:none">disabled</span></span>
-  </div>
-  <div class="settings-row">
-    <button type="button" class="btn-sm btn-primary" id="titlingSave">Save</button>
-    <button type="button" class="btn-sm" id="titlingRun">Run now</button>
-    <span class="muted" id="titlingStatus" role="status" aria-live="polite"></span>
-  </div>
-  <div class="settings-row">
-    <span class="muted">Last pass: <span id="titlingLastRun">{% if payload['titling'].last_run %}{{ payload['titling'].last_run }}{% else %}never{% endif %}</span></span>
-  </div>
-</div>
+  </section>
 
-<h2 style="margin-top:2rem">Relay limits</h2>
-<p class="muted">
-  The default ceiling for how long the gateway waits on a provider with <b>no bytes at all</b>
-  before it gives up on that step and tries the next one. A provider can override it on its own
-  panel — a local cold start and a cloud API differ by orders of magnitude, so the default is a
-  floor, not a rule. Minimum 30 seconds: below that a legitimate slow answer is killed mid-stream
-  and the request fails over to a paid provider for no reason.
-</p>
-<div class="card" style="max-width:36rem">
-  <div class="form-field">
-    <label class="form-label" for="relayReadTimeout">Silence timeout, seconds</label>
-    <input class="form-input" id="relayReadTimeout" type="number" min="30" step="1"
-           style="max-width:10rem" autocomplete="off">
-    <div class="form-help" id="relayReadTimeoutHelp">Loading…</div>
-  </div>
-  <div class="pd-head-row" style="margin-top:0.25rem">
-    <button class="btn btn-primary btn-sm" id="relaySaveBtn">Save</button>
-    <span class="muted" id="relayStatus"></span>
-  </div>
-  <div class="form-help" id="relayOverrides" style="margin-top:0.5rem"></div>
-</div>
-
-<h2 style="margin-top:2rem">Routing sources</h2>
-<p class="muted">
-  The two benchmarks LCP can route on. Each switch turns the source on for
-  <b>polling</b> and for the <b>routing tier</b> that reads it — one switch, so a source
-  cannot be off for one and on for the other.
-  With both on, a profile picks its tier per profile (§ Routing type on the profile's
-  Routing tab).
-</p>
-<div class="card" style="max-width:36rem">
-  {% if payload['sources'] %}
-  {% for name, s in payload['sources'].items() %}
-  <div class="form-field" id="srcRow-{{ name }}">
-    <label class="toggle">
-      <input type="checkbox" class="srcToggle" data-source="{{ name }}"
-             data-initial="{% if s.state == 'on' %}on{% else %}off{% endif %}"
-             {% if s.state == 'on' %} checked{% endif %}>
-      <span class="toggle-track" aria-hidden="true"></span>
-      <span class="toggle-label">{{ s.label }} — {% if s.state == 'on' %}ON{% elif s.state == 'off' %}OFF{% else %}not configured{% endif %}</span>
-    </label>
-    <div class="form-help">
-      Feeds {{ s.feeds }}.
-      {% if s.state == 'unset' %}
-      It has never been switched on, so it is not being polled — and the
-      <b>{{ s.tier }}</b> tier is <b>not</b> disabled by that (only an explicit OFF
-      disables a tier). Tick it to start polling.
-      {% else %}
-      Turning it off stops it being polled and makes the
-      <b>{{ s.tier }}</b> tier unavailable; profiles set to {{ s.tier }} fall back to
-      <b>static</b> until it is switched back on (their choice is kept, not deleted).
-      {% endif %}
+  {# ══ 2. GATEWAY RUNTIME (RELAY & CACHE) ═══════════════════════════════════ #}
+  <section class="set-section">
+    <div class="set-aside">
+      <h2>Gateway runtime</h2>
+      <p>
+        Stream silence timeouts for failover recovery and background refresh cadence for provider balances.
+      </p>
     </div>
-  </div>
-  {% endfor %}
-  <div class="form-help" style="margin-top:0.5rem">
-    <b>Tiers and what they need:</b>
-    <ul style="margin:0.375rem 0 0 1.1rem;padding:0">
-      {% for t in payload['tier_rows'] %}
-      <li>
-        <span class="mono">{{ t.name }}</span> —
-        {{ t.label }}{% if t.needs %} <span class="muted">(needs {{ t.needs }})</span>{% endif %}
-        {% if not t.available %}<span class="badge badge-error">unavailable</span>
-        <span class="muted">{{ t.reason }}</span>{% endif %}
-      </li>
-      {% endfor %}
-    </ul>
-  </div>
-  <div class="form-field" style="margin-top:0.75rem">
-    <button type="button" class="btn-sm btn-primary" id="sourcesSave">Save routing sources</button>
-    <span class="muted" id="sourcesStatus" role="status" aria-live="polite"></span>
-  </div>
-  {% else %}
-  <div class="empty">The source switches could not be read.</div>
-  {% endif %}
+    <div class="set-card">
+      <div class="set-card-body">
+        <div class="set-row">
+          <div class="set-row-label">
+            <b>Upstream silence timeout</b>
+            <span id="relayReadTimeoutHelp">Loading effective value…</span>
+          </div>
+          <div class="sc-form-row">
+            <input id="relayReadTimeout" type="number" min="30" step="1" style="width:6.5rem" autocomplete="off" aria-label="Silence timeout in seconds">
+            <span class="muted" style="font-size:0.78rem">sec</span>
+            <button type="button" class="btn btn-primary btn-sm" id="relaySaveBtn">Save</button>
+          </div>
+        </div>
+        <div class="set-foot-meta" id="relayOverrides" style="margin-top:-0.5rem"></div>
+        <div class="set-foot-meta" id="relayStatus" role="status" aria-live="polite" style="display:none"></div>
+
+        <hr class="set-divider">
+
+        <div class="set-row">
+          <div class="set-row-label">
+            <b>Usage scrape refresh interval</b>
+            <span>Background worker polls provider balances and quotas so pages stay instant.</span>
+          </div>
+          <div class="sc-form-row">
+            <input id="setCacheTtl" type="number" min="1" max="1440" step="1" style="width:6.5rem" autocomplete="off" aria-label="Refresh interval in minutes">
+            <span class="muted" style="font-size:0.78rem">min</span>
+            <button type="button" class="btn btn-primary btn-sm" id="setCacheSave">Save</button>
+          </div>
+        </div>
+      </div>
+      <div class="set-card-foot">
+        <span class="set-foot-meta" id="setCacheStatus" role="status" aria-live="polite">Per-provider timeout overrides live under Providers.</span>
+        <div class="set-foot-actions">
+          <button type="button" class="btn btn-outline btn-sm" id="setCacheRefresh">Refresh cache now</button>
+          <button type="button" class="btn btn-outline btn-sm" id="setCacheClear">Clear cache</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  {# ══ 3. BACKGROUND CONVERSATION TITLING ═══════════════════════════════════ #}
+  <section class="set-section">
+    <div class="set-aside">
+      <h2>Conversation titling</h2>
+      <p>
+        Names and summarizes captured conversations asynchronously in the background without touching the request path.
+      </p>
+    </div>
+    <div class="set-card">
+      <div class="set-card-body">
+        <div class="set-row">
+          <div class="set-row-label">
+            <b>Background titler</b>
+            <span>Last pass: <span class="mono" id="titlingLastRun">{% if payload['titling'].last_run %}{{ payload['titling'].last_run }}{% else %}never{% endif %}</span></span>
+          </div>
+          <label class="toggle" for="titlingEnabled">
+            <input type="checkbox" id="titlingEnabled"{% if payload["titling"].enabled %} checked{% endif %}>
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span class="toggle-label" id="titlingToggleText">{% if payload["titling"].enabled %}Enabled{% else %}Disabled{% endif %}</span>
+          </label>
+        </div>
+
+        <div class="set-fields-2">
+          <div class="sc-field">
+            <label for="titlingModel">Model used to title</label>
+            <select id="titlingModel">
+              <option value="">Default profile chain head</option>
+              {% for m in payload.models %}
+              <option value="{{ m }}"{% if payload["titling"].model == m %} selected{% endif %}>{{ m }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="sc-field">
+            <label for="titlingInterval">Interval (hours, 1–168)</label>
+            <input type="number" id="titlingInterval" min="1" max="168" value="{{ payload['titling'].interval_hours }}">
+          </div>
+        </div>
+
+        <div class="set-row">
+          <div class="set-row-label">
+            <b>Scope</b>
+            <span>Choose whether scheduled passes only fill missing titles or regenerate all.</span>
+          </div>
+          <div class="set-radio-group" role="radiogroup" aria-label="Titling scope">
+            <label class="set-radio-pill" for="titlingScopeUntitled">
+              <input type="radio" id="titlingScopeUntitled" name="titlingScope" value="untitled"
+                {% if payload['titling'].scope == 'untitled' %}checked{% endif %}>
+              <span>Only untitled</span>
+            </label>
+            <label class="set-radio-pill" for="titlingScopeAll">
+              <input type="radio" id="titlingScopeAll" name="titlingScope" value="all"
+                {% if payload['titling'].scope == 'all' %}checked{% endif %}>
+              <span>Re-title all</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="set-card-foot">
+        <span class="set-foot-meta" id="titlingStatus" role="status" aria-live="polite">Never runs on the request path.</span>
+        <div class="set-foot-actions">
+          <button type="button" class="btn btn-outline btn-sm" id="titlingRun">Run now</button>
+          <button type="button" class="btn btn-primary btn-sm" id="titlingSave">Save titling</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
 </div>
-
-<!-- Model-intelligence polling/model settings were REMOVED 2026-11-15 on the
-     operator's direction: those controls now live on the Models page, where the
-     poll results render, and only the titling job keeps its settings here.
-     The model-intel API and poller are unchanged.
-     RESTORED 2026-11-21 for the SOURCES only, not the poller controls: the operator
-     asked for "configurable which one to turn on in global settings", and this is the
-     estate-level settings page. The save goes to the same model-intel endpoint. -->
-
 {% endblock %}
 
 {% block scripts %}
 <script>
-// One save handler. textContent, never innerHTML: the status line shows server
-// error strings, which are attacker-influenced only in theory — but a status
-// span is exactly where a habit of innerHTML eventually bites.
 (function () {
-  var btn = document.getElementById('titlingSave');
-  var status = document.getElementById('titlingStatus');
-  var runBtn = document.getElementById('titlingRun');
-  var lastRun = document.getElementById('titlingLastRun');
+  // ── Smart Routing Classifier ──
+  var scSel = document.getElementById('scClassifierModel');
+  var scTo = document.getElementById('scClassifierTimeout');
+  var scSave = document.getElementById('scClassifierSave');
+  var scSt = document.getElementById('scClassifierStatus');
+  var scPill = document.getElementById('scGlobalPill');
+  var scTestBtn = document.getElementById('scTestBtn');
+  var scTestIn = document.getElementById('scTestPrompt');
+  var scTestOut = document.getElementById('scTestResult');
 
-  function scopeValue() {
-    var r = document.querySelector('input[name="titlingScope"]:checked');
-    return r ? r.value : 'untitled';
+  function parsePair(val) {
+    if (!val || val.indexOf('::') < 0) return { provider: '', model: '' };
+    var idx = val.indexOf('::');
+    return { provider: val.slice(0, idx), model: val.slice(idx + 2) };
   }
 
-  // Live clamp feedback: the server clamps 1-168, but the operator should see
-  // the correction happen instead of saving a value they did not intend.
-  var intervalInput = document.getElementById('titlingInterval');
-  var chipOn = document.getElementById('titlingSummaryChip');
-  var chipOff = document.getElementById('titlingSummaryChipOff');
-  function paintEnabledChip(on) {
-    if (chipOn) chipOn.style.display = on ? '' : 'none';
-    if (chipOff) chipOff.style.display = on ? 'none' : '';
+  if (scSave) scSave.addEventListener('click', function () {
+    var pair = parsePair(scSel.value);
+    var timeoutMs = parseInt(scTo.value, 10) || 1500;
+    scSave.disabled = true;
+    scSt.textContent = 'Saving…';
+    scSt.style.color = '';
+    api('POST', '/api/routing/smart/classifier', {
+      provider: pair.provider,
+      model: pair.model,
+      timeout_ms: timeoutMs
+    }).then(function (d) {
+      if (d && d.ok) {
+        var c = d.classifier || {};
+        scSt.textContent = c.configured ? ('Saved (' + c.provider + ' / ' + c.model + ').') : 'Classifier disabled.';
+        scSt.style.color = 'hsl(var(--green-fg))';
+        if (scPill) {
+          scPill.textContent = c.configured ? (c.provider + ' / ' + c.model) : 'Disabled';
+          scPill.classList.toggle('on', !!c.configured);
+        }
+      } else {
+        scSt.textContent = (d && d.error) || 'Save failed.';
+        scSt.style.color = 'hsl(var(--red-fg))';
+      }
+    }).catch(function () {
+      scSt.textContent = 'Save failed.';
+      scSt.style.color = 'hsl(var(--red-fg))';
+    }).finally(function () { scSave.disabled = false; });
+  });
+
+  if (scTestBtn) scTestBtn.addEventListener('click', function () {
+    var msg = (scTestIn.value || '').trim();
+    if (!msg) { scTestIn.focus(); return; }
+    var pair = parsePair(scSel.value);
+    var timeoutMs = parseInt(scTo.value, 10) || 1500;
+    scTestBtn.disabled = true;
+    scTestOut.style.display = 'flex';
+    scTestOut.innerHTML = '<span class="muted">Classifying…</span>';
+    api('POST', '/api/routing/smart/test', {
+      message: msg,
+      provider: pair.provider,
+      model: pair.model,
+      timeout_ms: timeoutMs
+    }).then(function (d) {
+      if (d && d.ok && d.tier) {
+        var cls = d.tier === 'trivial' ? 'tier-trivial' : (d.tier === 'complex' ? 'tier-complex' : 'tier-standard');
+        scTestOut.innerHTML =
+          '<span class="tier-badge ' + cls + '">' + d.tier + '</span>' +
+          '<span class="mono muted">' + d.latency_ms + ' ms · ' + d.provider + '/' + d.model + '</span>';
+      } else {
+        var err = document.createElement('span');
+        err.style.color = 'hsl(var(--red-fg))';
+        err.textContent = (d && d.error) || 'Classification failed.';
+        scTestOut.textContent = '';
+        scTestOut.appendChild(err);
+      }
+    }).catch(function () {
+      scTestOut.textContent = 'Request failed.';
+    }).finally(function () { scTestBtn.disabled = false; });
+  });
+
+  // ── Relay limits ──
+  var relayInput = document.getElementById('relayReadTimeout');
+  var relayHelp = document.getElementById('relayReadTimeoutHelp');
+  var relayOverrides = document.getElementById('relayOverrides');
+  var relayBtn = document.getElementById('relaySaveBtn');
+  var relayStatus = document.getElementById('relayStatus');
+
+  function loadRelay() {
+    fetch('/api/settings/relay', {credentials: 'same-origin'}).then(function (r) { return r.json(); })
+      .then(function (d) {
+        relayInput.value = d.upstream_read_timeout_s != null ? d.upstream_read_timeout_s : d.effective_s;
+        var src = d.source === 'settings' ? 'custom' : (d.source === 'env' ? 'env var' : 'default');
+        relayHelp.textContent = 'Effective: ' + d.effective_s + 's (' + src + ', min ' + d.min_s + 's).';
+        var names = Object.keys(d.provider_overrides || {});
+        relayOverrides.textContent = names.length
+          ? 'Provider overrides: ' + names.map(function (n) { return n + ' = ' + d.provider_overrides[n] + 's'; }).join(', ')
+          : '';
+      }).catch(function () { relayHelp.textContent = 'Could not load relay timeout.'; });
   }
-  paintEnabledChip(document.getElementById('titlingEnabled').checked);
-  intervalInput.addEventListener('change', function () {
-    var v = parseInt(intervalInput.value, 10);
-    if (isNaN(v)) return;
-    var clamped = Math.min(168, Math.max(1, v));
-    if (clamped !== v) {
-      intervalInput.value = clamped;
-      status.textContent = 'Interval clamped to ' + clamped + 'h (allowed 1-168).';
-    }
-  });
-
-  btn.addEventListener('click', function () {
-    var body = {
-      enabled: document.getElementById('titlingEnabled').checked,
-      model: document.getElementById('titlingModel').value || null,
-      interval_hours: parseInt(document.getElementById('titlingInterval').value, 10) || 24,
-      scope: scopeValue()
-    };
-    paintEnabledChip(body.enabled);
-    btn.disabled = true;
-    status.textContent = 'Saving…';
-    fetch('/api/settings/conversations', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(body)
-    }).then(function (r) {
-      return r.json().then(function (data) { return {ok: r.ok, data: data}; });
-    }).then(function (res) {
-      if (res.ok && res.data.ok) {
-        status.textContent = 'Saved.';
-      } else {
-        status.textContent = (res.data && res.data.error) || 'Save failed.';
-      }
-    }).catch(function () {
-      status.textContent = 'Save failed.';
-    }).finally(function () { btn.disabled = false; });
-  });
-
-  runBtn.addEventListener('click', function () {
-    runBtn.disabled = true;
-    status.textContent = 'Titling…';
-    fetch('/api/settings/conversations/title', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({scope: scopeValue()})
-    }).then(function (r) {
-      return r.json().then(function (data) { return {ok: r.ok, data: data}; });
-    }).then(function (res) {
-      if (res.ok && res.data.ok) {
-        status.textContent = 'Titled ' + res.data.titled + ' / scanned ' + res.data.scanned +
-          ' (' + res.data.scope + ').';
-        if (res.data.at && lastRun) { lastRun.textContent = res.data.at; }
-      } else {
-        status.textContent = (res.data && res.data.error) || 'Titling failed.';
-      }
-    }).catch(function () {
-      status.textContent = 'Titling failed.';
-    }).finally(function () { runBtn.disabled = false; });
-  });
-})();
-
-// ── Routing sources (2026-11-21) ───────────────────────────────────────────
-// Saved through the model-intel settings endpoint, which already owns
-// `sources.<name>.accepted` — the same switch the poller reads. One writer, so polling
-// and the routing tiers cannot disagree about whether a source is on.
-(function () {
-  var btn = document.getElementById('sourcesSave');
-  if (!btn) return;
-  var status = document.getElementById('sourcesStatus');
-  btn.addEventListener('click', function () {
-    // Send ONLY the switches the operator actually changed.
-    //
-    // Sending all of them was a trap: a never-configured source renders unchecked, so a
-    // plain Save would write `accepted: false` for it — turning "never configured" (no
-    // gate) into an explicit OFF (tier disabled), a change nobody asked for. Verified on
-    // prod 2026-11-22 where LMArena was in exactly that state.
-    var sources = {};
-    var changed = 0;
-    var boxes = document.querySelectorAll('.srcToggle');
-    for (var i = 0; i < boxes.length; i++) {
-      var now = boxes[i].checked ? 'on' : 'off';
-      if (now !== boxes[i].dataset.initial) {
-        sources[boxes[i].dataset.source] = {accepted: boxes[i].checked};
-        changed++;
-      }
-    }
-    if (!changed) {
-      status.textContent = 'No changes.';
+  if (relayBtn) relayBtn.addEventListener('click', function () {
+    var v = parseFloat(relayInput.value);
+    relayStatus.style.display = 'block';
+    if (!isFinite(v) || v < 30) {
+      relayStatus.textContent = 'Minimum timeout is 30 seconds.';
+      relayStatus.style.color = 'hsl(var(--red-fg))';
       return;
     }
-    btn.disabled = true;
-    status.textContent = 'Saving ' + changed + ' change(s)…';
-    fetch('/api/model-intel/settings', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({sources: sources})
-    }).then(function (r) {
-      return r.json().then(function (d) { return {ok: r.ok, data: d}; });
-    }).then(function (res) {
-      if (res.ok && res.data.ok) {
-        // A reload is the honest confirmation: the tier list, the profile pages and the
-        // disabled options are all server-rendered from this value.
-        status.textContent = 'Saved — reloading…';
-        location.reload();
-      } else {
-        status.textContent = (res.data && res.data.error) || 'Save failed.';
-        btn.disabled = false;
-      }
-    }).catch(function () {
-      status.textContent = 'Save failed.';
-      btn.disabled = false;
-    });
-  });
-})();
-
-// ── Relay limits (2026-11-28) ─────────────────────────────────────────────
-// Reads the effective value AND where it came from. "900 because nobody said
-// otherwise" and "900 because the compose file pinned it" behave differently the
-// moment this page is edited, so the card says which one you are looking at.
-(function () {
-  var input = document.getElementById('relayReadTimeout');
-  var help = document.getElementById('relayReadTimeoutHelp');
-  var overridesEl = document.getElementById('relayOverrides');
-  var btn = document.getElementById('relaySaveBtn');
-  var status = document.getElementById('relayStatus');
-  if (!input || !btn) return;
-
-  function describe(d) {
-    var src = d.source === 'settings' ? 'set here'
-            : d.source === 'env' ? 'pinned by LCP_UPSTREAM_READ_TIMEOUT in the container env'
-            : 'built-in default';
-    help.textContent = 'In effect: ' + d.effective_s + ' s (' + src + '). Minimum ' + d.min_s + ' s.';
-    var names = Object.keys(d.provider_overrides || {});
-    if (names.length) {
-      overridesEl.textContent = 'Providers overriding this: '
-        + names.map(function (n) { return n + ' = ' + d.provider_overrides[n] + ' s'; }).join(', ');
-    } else {
-      overridesEl.textContent = 'No provider has its own value — they all use the default above.';
-    }
-  }
-
-  function load() {
-    fetch('/api/settings/relay', {credentials: 'same-origin'})
-      .then(function (r) { return r.json(); })
-      .then(function (d) {
-        input.value = d.upstream_read_timeout_s != null ? d.upstream_read_timeout_s : d.effective_s;
-        describe(d);
-      })
-      .catch(function () { help.textContent = 'Could not load the current value.'; });
-  }
-
-  btn.addEventListener('click', function () {
-    var v = parseFloat(input.value);
-    if (!isFinite(v) || v < 30) { status.textContent = 'Must be at least 30 seconds.'; return; }
-    btn.disabled = true; status.textContent = 'Saving...';
+    relayBtn.disabled = true;
+    relayStatus.textContent = 'Saving…';
+    relayStatus.style.color = '';
     fetch('/api/settings/relay', {
       method: 'POST', credentials: 'same-origin',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({upstream_read_timeout_s: v})
     }).then(function (r) { return r.json().then(function (d) { return {ok: r.ok, data: d}; }); })
       .then(function (res) {
-        if (!res.ok) { status.textContent = res.data.error || 'Save failed.'; return; }
-        status.textContent = 'Saved — new steps use it immediately.';
-        load();
-      })
-      .catch(function () { status.textContent = 'Save failed.'; })
-      .finally(function () { btn.disabled = false; });
+        relayStatus.textContent = res.ok ? 'Timeout saved.' : (res.data.error || 'Save failed.');
+        relayStatus.style.color = res.ok ? 'hsl(var(--green-fg))' : 'hsl(var(--red-fg))';
+        if (res.ok) loadRelay();
+      }).catch(function () {
+        relayStatus.textContent = 'Save failed.';
+        relayStatus.style.color = 'hsl(var(--red-fg))';
+      }).finally(function () { relayBtn.disabled = false; });
+  });
+  loadRelay();
+
+  // ── Usage scrape cache ──
+  var ttlIn = document.getElementById('setCacheTtl');
+  var cSt = document.getElementById('setCacheStatus');
+  fetch('/api/settings', {credentials: 'same-origin'}).then(function (r) { return r.json(); })
+    .then(function (d) {
+      var sec = (d && d.settings && d.settings.cost_cache_default_ttl) || (d && d.default_ttl_seconds) || 900;
+      if (ttlIn) ttlIn.value = Math.max(1, Math.round(Number(sec) / 60));
+    }).catch(function () { if (ttlIn) ttlIn.value = 15; });
+
+  var saveCacheBtn = document.getElementById('setCacheSave');
+  if (saveCacheBtn) saveCacheBtn.addEventListener('click', function () {
+    var mins = parseInt(ttlIn.value, 10) || 15;
+    cSt.textContent = 'Saving…';
+    api('POST', '/api/settings', { cost_cache_default_ttl: mins * 60 }).then(function (d) {
+      cSt.textContent = (d && d.error) ? d.error : ('Refresh interval saved (' + mins + ' min).');
+      cSt.style.color = (d && d.error) ? 'hsl(var(--red-fg))' : 'hsl(var(--green-fg))';
+    }).catch(function () { cSt.textContent = 'Save failed.'; });
+  });
+  var refBtn = document.getElementById('setCacheRefresh');
+  if (refBtn) refBtn.addEventListener('click', function () {
+    cSt.textContent = 'Refreshing…';
+    api('POST', '/api/settings/cache/refresh', {}).then(function () {
+      cSt.textContent = 'Background cache refresh queued.';
+      cSt.style.color = 'hsl(var(--green-fg))';
+    }).catch(function () { cSt.textContent = 'Refresh failed.'; });
+  });
+  var clrBtn = document.getElementById('setCacheClear');
+  if (clrBtn) clrBtn.addEventListener('click', function () {
+    cSt.textContent = 'Clearing…';
+    api('POST', '/api/settings/cache/clear', {}).then(function () {
+      cSt.textContent = 'Usage cache cleared.';
+      cSt.style.color = 'hsl(var(--green-fg))';
+    }).catch(function () { cSt.textContent = 'Clear failed.'; });
   });
 
-  load();
-})();
+  // ── Conversation titling ──
+  var btn = document.getElementById('titlingSave');
+  var status = document.getElementById('titlingStatus');
+  var runBtn = document.getElementById('titlingRun');
+  var lastRun = document.getElementById('titlingLastRun');
+  var intervalInput = document.getElementById('titlingInterval');
+  var toggleBox = document.getElementById('titlingEnabled');
+  var toggleTxt = document.getElementById('titlingToggleText');
 
-// Model-intelligence JS moved to the Models page (2026-11-15).
+  if (toggleBox && toggleTxt) toggleBox.addEventListener('change', function () {
+    toggleTxt.textContent = toggleBox.checked ? 'Enabled' : 'Disabled';
+  });
+
+  function scopeValue() {
+    var r = document.querySelector('input[name="titlingScope"]:checked');
+    return r ? r.value : 'untitled';
+  }
+  if (intervalInput) intervalInput.addEventListener('change', function () {
+    var v = parseInt(intervalInput.value, 10);
+    if (isNaN(v)) return;
+    intervalInput.value = Math.min(168, Math.max(1, v));
+  });
+
+  if (btn) btn.addEventListener('click', function () {
+    var body = {
+      enabled: toggleBox.checked,
+      model: document.getElementById('titlingModel').value || null,
+      interval_hours: parseInt(intervalInput.value, 10) || 24,
+      scope: scopeValue()
+    };
+    btn.disabled = true;
+    status.textContent = 'Saving…';
+    status.style.color = '';
+    fetch('/api/settings/conversations', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    }).then(function (r) { return r.json().then(function (data) { return {ok: r.ok, data: data}; }); })
+      .then(function (res) {
+        status.textContent = (res.ok && res.data.ok) ? 'Titling settings saved.' : ((res.data && res.data.error) || 'Save failed.');
+        status.style.color = (res.ok && res.data.ok) ? 'hsl(var(--green-fg))' : 'hsl(var(--red-fg))';
+      }).catch(function () {
+        status.textContent = 'Save failed.';
+        status.style.color = 'hsl(var(--red-fg))';
+      }).finally(function () { btn.disabled = false; });
+  });
+
+  if (runBtn) runBtn.addEventListener('click', function () {
+    runBtn.disabled = true;
+    status.textContent = 'Titling…';
+    fetch('/api/settings/conversations/title', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({scope: scopeValue()})
+    }).then(function (r) { return r.json().then(function (data) { return {ok: r.ok, data: data}; }); })
+      .then(function (res) {
+        if (res.ok && res.data.ok) {
+          status.textContent = 'Titled ' + res.data.titled + ' / ' + res.data.scanned + '.';
+          status.style.color = 'hsl(var(--green-fg))';
+          if (res.data.at && lastRun) lastRun.textContent = res.data.at;
+        } else {
+          status.textContent = (res.data && res.data.error) || 'Titling failed.';
+          status.style.color = 'hsl(var(--red-fg))';
+        }
+      }).catch(function () { status.textContent = 'Titling failed.'; })
+      .finally(function () { runBtn.disabled = false; });
+  });
+})();
 </script>
 {% endblock %}

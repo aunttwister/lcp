@@ -65,6 +65,7 @@ class _TH(LCPHandler):
 
 # ── lancedb_backend.py: MemoryError re-raise inside recall search ────────────
 
+@pytest.mark.skipif(__import__("importlib").util.find_spec("lancedb") is None, reason="optional lancedb not installed")
 class TestLanceRecallMemoryError:
     def test_memory_error_propagates(self, tmp_path):
         # 201: MemoryError from the search block propagates, NOT wrapped
@@ -182,18 +183,6 @@ class TestEndpointErrorBranches:
         payload = ep._send_json.call_args[0][0]
         assert payload["ok"] is True and "plan_id" not in payload
 
-    def test_registry_api_500(self, temp_db):
-        # endpoints.py 2318-2319: a broken registry read → 500 error dict.
-        # The handler reads the registry through api.model_names (raw sqlite3),
-        # not the SQLAlchemy session, so the failure is provoked on the accessor
-        # it actually calls; the endpoint must convert it to a 500 error body
-        # rather than let the exception escape.
-        h = _TH("/api/models/registry", engine=temp_db)
-        with patch("src.api.model_names.registry_entries",
-                   side_effect=RuntimeError("registry unreadable")):
-            h._serve_registry_api()
-        assert h._status() == 500
-        assert "registry unreadable" in _json(h)["error"]
 
 # ── handler.py: static traversal via do_GET + branch routes ──────────────────
 
@@ -225,9 +214,3 @@ class TestHandlerRoutes:
             h.do_GET()
         m.assert_called_once()
 
-    def test_capability_route(self, temp_db):
-        # handler.py 348 → dispatch to _serve_capability_api
-        h = _TH("/api/models/capability", engine=temp_db)
-        with patch.object(LCPHandler, "_serve_capability_api") as m:
-            h.do_GET()
-        m.assert_called_once()

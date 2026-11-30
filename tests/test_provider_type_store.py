@@ -37,16 +37,15 @@ def store(engine):
 
 
 class TestCheckConstraint:
-    def test_the_table_holds_only_the_four_known_types(self, engine):
+    def test_the_table_rejects_empty_provider_type(self, engine):
         db = str(engine.url.database)
         con = sqlite3.connect(db)
         cols = [c[1] for c in con.execute("PRAGMA table_info(provider_types)")]
         assert "provider" in cols and "type" in cols
-        # DB-level refusal: insert outside the four types fails.
         with pytest.raises(sqlite3.IntegrityError, match="ck_provider_types_type"):
             con.execute(
                 "INSERT INTO provider_types (provider,type,created_at,updated_at) "
-                "VALUES ('x','nonsense','2026','2026')"
+                "VALUES ('x','   ','2026','2026')"
             )
         con.close()
 
@@ -87,9 +86,12 @@ class TestStoreResolution:
 
 
 class TestWrites:
-    def test_set_rejects_an_unknown_type(self, store):
+    def test_set_rejects_an_invalid_slug(self, store):
         with pytest.raises(ValueError):
-            store.set("x", "nope")
+            store.set("x", "bad type!!")
+        # Generalized first-class types like openai and ollama are accepted.
+        store.set("my-openai", "openai")
+        assert store.get("my-openai") == "openai"
 
     def test_set_normalises_case_and_whitespace(self, store, engine):
         store.set("x", "  LOCAL ")

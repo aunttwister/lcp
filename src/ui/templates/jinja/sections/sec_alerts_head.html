@@ -1,0 +1,83 @@
+{% if tab == 'alerts' %}
+<style>
+.alerts-toolbar { display: flex; gap: 0.625rem; margin-bottom: 1rem; flex-wrap: wrap; align-items: center; }
+.segmented { display: inline-flex; background: hsl(var(--secondary)); border-radius: var(--radius); padding: 2px; }
+.segmented button { padding: 0.3rem 0.75rem; font-size: 0.75rem; background: none; border: none; border-radius: calc(var(--radius) - 2px); color: hsl(var(--muted-foreground)); cursor: pointer; font-weight: 500; font-family: inherit; transition: all 0.15s; }
+.segmented button.active { background: hsl(var(--background)); color: hsl(var(--foreground)); box-shadow: 0 1px 3px rgb(0 0 0 / 0.08); }
+.alerts-table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+.alerts-table th { text-align: left; padding: 0.5rem 0.6rem; border-bottom: 2px solid hsl(var(--card-border)); color: hsl(var(--muted-foreground)); font-weight: 600; font-size: 0.68rem; text-transform: uppercase; white-space: nowrap; }
+.alerts-table td { padding: 0.42rem 0.6rem; border-bottom: 1px solid hsl(var(--card-border) / 0.35); }
+.alerts-table tbody tr { transition: background 0.1s; cursor: pointer; }
+.alerts-table tbody tr:hover { background: hsl(var(--card) / 0.6); }
+.alerts-table .mono { font-family: 'SF Mono', Monaco, monospace; font-size: 0.72rem; }
+/* Severity and status capsules — ONE geometry for both columns.
+   As inline-block the 5.2px shape glyph plus its margin tipped "critical",
+   "warning" and "resolved" onto a second line inside the ~78px Severity
+   column, so those pills rendered 37px tall against 20px for "info" and the
+   table's row heights were 36 / 37 / 52px. An inline-FLEX label cannot wrap,
+   so the pill is one line at any column width. */
+.badge-sev {
+  display: inline-flex; align-items: center; gap: 0.34em;
+  padding: 0.18rem 0.5rem; border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 0.65rem; font-weight: 600; line-height: 1;
+  letter-spacing: 0.03em; text-transform: uppercase; white-space: nowrap;
+}
+/* Tinted fill + hairline border in the same hue, on the theme tokens rather
+   than hand-picked hexes: the label reaches 4.8:1 or better against its OWN
+   fill (a solid saturated block only reached ~3:1 on the dark ones). */
+.badge-info     { color: hsl(190 80% 50%);           background: hsl(190 80% 50% / 0.13); border-color: hsl(190 80% 50% / 0.34); }
+.badge-warning  { color: hsl(var(--amber-fg));       background: hsl(var(--amber-fg) / 0.13); border-color: hsl(var(--amber-fg) / 0.34); }
+.badge-critical { color: hsl(var(--red-fg));         background: hsl(var(--red-fg) / 0.13); border-color: hsl(var(--red-fg) / 0.34); }
+/* FIRING is a state, not a severity: it used critical-red and every INFO row
+   read as an emergency. Amber keeps "attention" without spending red, which
+   stays reserved for critical severity. */
+.badge-firing   { color: hsl(var(--amber-fg));       background: hsl(var(--amber-fg) / 0.13); border-color: hsl(var(--amber-fg) / 0.34); }
+.badge-resolved { color: hsl(var(--green-fg));       background: hsl(var(--green-fg) / 0.13); border-color: hsl(var(--green-fg) / 0.34); }
+/* Shape prefixes: severity survives a monochrome / colour-blind render.
+   Pure CSS shapes — the \2139 info glyph renders as "⅂" in some fonts.
+   SEVERITY ONLY: the status pills used to inherit a transparent 8.5px stub —
+   invisible dead space at the head of every "firing" / "resolved" pill. */
+.badge-sev::before { content: ""; flex: none; width: 0.5em; height: 0.5em; border-radius: 50%; background: currentColor; }
+.badge-info::before { background: transparent; border: 1px solid currentColor; }
+.badge-warning::before { border-radius: 0; background: currentColor; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.badge-firing::before, .badge-resolved::before { content: none; }
+.alert-detail { display: none; background: hsl(var(--card)); padding: 0.75rem 1rem; margin-top: 0.25rem; border-left: 3px solid hsl(var(--primary)); border-radius: 0 var(--radius) var(--radius) 0; font-size: 0.75rem; }
+.alert-detail.open { display: block; }
+.alert-detail pre { background: hsl(var(--background)); padding: 0.5rem 0.75rem; border-radius: var(--radius); overflow-x: auto; font-size: 0.7rem; white-space: pre-wrap; word-break: break-word; margin-top: 0.25rem; }
+.alert-detail .dl-row { display: flex; gap: 0.5rem; margin-bottom: 0.25rem; }
+.alert-detail .dl-key { color: hsl(var(--muted-foreground)); min-width: 80px; font-weight: 600; }
+.ack-btn { padding: 0.2rem 0.5rem; font-size: 0.65rem; background: hsl(var(--secondary)); border: 1px solid hsl(var(--card-border)); border-radius: var(--radius); color: hsl(var(--foreground)); cursor: pointer; font-family: inherit; }
+.ack-btn:hover { border-color: hsl(var(--ring)); }
+.ack-btn:disabled { opacity: 0.4; cursor: default; }
+.empty-state { text-align: center; padding: 3rem 1rem; color: hsl(var(--muted-foreground)); }
+.empty-state h3 { color: hsl(var(--foreground)); margin-bottom: 0.5rem; }
+/* A count badge is information, not an alarm: it used alert-red and competed
+   with real danger signals. Neutral accent now. */
+.active-count { background: hsl(var(--primary) / 0.15); color: hsl(var(--primary)); padding: 0.12rem 0.5rem; border-radius: 9999px; font-size: 0.68rem; font-weight: 700; margin-left: 0.35rem; display: none; }
+/* Timestamps never wrap into two lines */
+.alerts-table td:first-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.active-count.show { display: inline; }
+/* Thresholds panel — collapsible, one group per provider. */
+.threshold-panel { margin-bottom: 1rem; }
+.threshold-panel > summary { cursor: pointer; padding: 0.6rem 0.75rem; font-weight: 600; font-size: 0.85rem; }
+.threshold-panel > summary .sub { font-weight: 400; color: hsl(var(--muted-foreground)); margin-left: 0.5rem; font-size: 0.75rem; }
+.threshold-body { padding: 0 0.75rem 0.85rem; }
+.threshold-toolbar { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0 0.75rem; }
+.threshold-status { font-size: 0.75rem; color: hsl(var(--muted-foreground)); }
+.threshold-status.ok { color: hsl(var(--green-fg, 140 60% 45%)); }
+.threshold-status.err { color: hsl(var(--red-fg)); }
+.provider-group { border: 1px solid hsl(var(--card-border)); border-radius: var(--radius); margin-bottom: 0.5rem; background: hsl(var(--card) / 0.35); }
+.provider-group > summary { cursor: pointer; padding: 0.5rem 0.7rem; font-size: 0.78rem; font-weight: 600; display: flex; gap: 0.5rem; align-items: center; }
+.provider-group > summary .tag { font-weight: 400; font-size: 0.68rem; color: hsl(var(--muted-foreground)); }
+.provider-group > summary .tag.warn { color: hsl(var(--amber-fg, 40 90% 55%)); }
+.threshold-table { width: 100%; border-collapse: collapse; font-size: 0.75rem; }
+.threshold-table th { text-align: left; padding: 0.35rem 0.5rem; color: hsl(var(--muted-foreground)); font-size: 0.65rem; text-transform: uppercase; border-bottom: 1px solid hsl(var(--card-border)); }
+.threshold-table td { padding: 0.32rem 0.5rem; border-bottom: 1px solid hsl(var(--card-border) / 0.3); vertical-align: middle; }
+.threshold-table input[type=number] { width: 5.5rem; padding: 0.2rem 0.35rem; font-family: inherit; font-size: 0.75rem; background: hsl(var(--background)); color: hsl(var(--foreground)); border: 1px solid hsl(var(--card-border)); border-radius: var(--radius); }
+.threshold-table input:disabled { opacity: 0.45; }
+.threshold-table .muted { color: hsl(var(--muted-foreground)); }
+.threshold-table .dir { font-size: 0.68rem; color: hsl(var(--muted-foreground)); }
+.threshold-table .customised { font-size: 0.65rem; color: hsl(var(--muted-foreground)); margin-left: 0.35rem; }
+</style>
+{% endif %}

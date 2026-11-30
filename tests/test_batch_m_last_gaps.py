@@ -81,36 +81,10 @@ class TestPaddedGuards:
     def test_main_py(self):
         _padded_guard("src.main")            # main.py:181
 
-    def test_seed_capabilities(self):
-        _padded_guard("src.api.seed_capabilities")    # 597
 
 
 # ── seed_capabilities.py 380: defensive 'not releases' branch ───────────────
 
-class TestEffectiveReleasesEmptySet:
-    def test_empty_release_set_skipped(self):
-        # 379-380: by-design-unreachable by normal rows (a set always gets an
-        # item), so inject the impossible state via the caller frame's
-        # write-through locals proxy (PEP 558) — the branch itself is then
-        # executed and its effect asserted.
-        from src.api.seed_capabilities import effective_releases
-        import sys
-
-        class Row:
-            model = "ghost-model"
-            release_label = "2026-01-01"
-
-        def rows_gen():
-            yield Row()
-            fr = sys._getframe()
-            while fr is not None and "by_model" not in fr.f_locals:
-                fr = fr.f_back
-            assert fr is not None, "caller frame not found"
-            fr.f_locals["by_model"]["ghost-empty"] = set()   # empty → skipped
-
-        out = effective_releases(rows_gen(), {})
-        assert out == {"ghost-model": "2026-01-01"}
-        assert "ghost-empty" not in out
 
 
 # ── opencode_api.py 263: non-positive credit value → continue ────────────────
@@ -131,39 +105,6 @@ class TestLlamaNoPath:
 
 # ── router.py 2007 + 2198 ────────────────────────────────────────────────────
 
-class TestPreferUnservedAndExplore:
-    def test_model_prefer_provider_not_serving(self, db):
-        # 1949-1950 + 1958-1959: chain-as-source-of-truth — the preferred
-        # model's logical name must match a chain step's model; a chain
-        # whose models do NOT include the preferred model yields no
-        # expansion, so the chain is left untouched (no prefer fired).
-        from src.api.router import CapabilityRouter
-        r = CapabilityRouter(enabled=True, db_path=db)
-        chain = [{"provider": "p1", "model": "other"}]
-        with patch.object(r, "_rules", return_value=[
-                {"action": "prefer", "model": "mm"}]):
-            cands, fired = r._apply_rules(chain, "coding", "l2")
-        assert cands == chain and fired == []
-
-    def test_explore_action_when_head_changes(self, db):
-        # 2197-2198: policy explore + head changed → action 'explore'
-        from src.api.router import CapabilityRouter
-        r = CapabilityRouter(enabled=True, db_path=db)
-        chain = [{"provider": "p", "model": "m"}]
-        new_chain = [{"provider": "other", "model": "m"}]
-        with patch.object(r, "_apply_blocks",
-                          return_value=(list(chain), [], set(), set())), \
-             patch.object(r, "_resolve_prefer", return_value=(None, None, [])), \
-             patch.object(r, "_candidate_models", return_value={"m"}), \
-             patch.object(r, "_choose_target_model", return_value="m"), \
-             patch.object(r, "_build_chain_for_model", return_value=list(new_chain)), \
-             patch.object(r, "_score_model", return_value=0.8), \
-             patch.object(r, "_effective_policy",
-                          return_value=("explore", 0.0)):
-            out = r.select_step([{"role": "user", "content": "hi"}],
-                                chain=list(chain))
-        assert r._decisions[-1]["action"] == "explore"
-        assert out is not None
 
 
 # ── setup.py 1050: bench install log trim ───────────────────────────────────
@@ -181,8 +122,3 @@ class TestRouteDispatch:
             h.do_GET()
         m.assert_called_once()
 
-    def test_registry_route(self):
-        h = _TH("/api/models/registry")             # → 348
-        with patch.object(LCPHandler, "_serve_registry_api") as m:
-            h.do_GET()
-        m.assert_called_once()

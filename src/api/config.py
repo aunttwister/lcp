@@ -370,14 +370,44 @@ ROUTING_MODES = ("", "static", "dynamic")
 # (`local-zgx`, `local-sparks`) are the same *type* as their sibling, and only
 # the credential + the traffic rows are per name. Declared as
 # `providers.<name>.type`; inference below keeps an undeclared entry working.
-PROVIDER_TYPES = ("commandcode", "opencode", "deepseek", "local")
+import re as _re
+
+PROVIDER_TYPES = (
+    "openai",
+    "anthropic",
+    "deepseek",
+    "openrouter",
+    "google",
+    "ollama",
+    "vllm",
+    "local",
+    "opencode",
+    "commandcode",
+    "custom",
+)
+
+_PROVIDER_TYPE_SLUG_RE = _re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+def is_valid_provider_type(value: Any) -> bool:
+    """True when *value* is a valid lowercase provider-type slug."""
+    return isinstance(value, str) and bool(_PROVIDER_TYPE_SLUG_RE.match(value.strip().lower()))
+
 
 # Name → type, applied only when nothing is declared. Ordered: the first prefix
 # that matches wins, so a specific family cannot be shadowed by a broader one.
 _TYPE_BY_NAME = (
     ("commandcode", "commandcode"),
     ("opencode", "opencode"),
+    ("openrouter", "openrouter"),
+    ("anthropic", "anthropic"),
+    ("claude", "anthropic"),
+    ("openai", "openai"),
     ("deepseek", "deepseek"),
+    ("google", "google"),
+    ("gemini", "google"),
+    ("ollama", "ollama"),
+    ("vllm", "vllm"),
     ("llamacpp", "local"),
     ("local", "local"),
 )
@@ -419,7 +449,7 @@ def provider_type_of(name: str, entry: Any = None) -> str:
         pass
     if isinstance(entry, dict):
         raw = entry.get("type")
-        if isinstance(raw, str) and raw.strip().lower() in PROVIDER_TYPES:
+        if is_valid_provider_type(raw):
             declared = raw.strip().lower()
     return declared or infer_provider_type(name)
 
@@ -604,10 +634,10 @@ def validate_gateway_config(raw: dict) -> list[str]:
         declared = pentry.get("type")
         if declared is None or (isinstance(declared, str) and not declared.strip()):
             continue
-        if not isinstance(declared, str) or declared.strip().lower() not in PROVIDER_TYPES:
+        if not is_valid_provider_type(declared):
             problems.append(
-                f"provider '{pname}' declares type '{declared}', which is not one of: "
-                + ", ".join(PROVIDER_TYPES)
+                f"provider '{pname}' declares invalid type '{declared}' "
+                "(must be a lowercase slug such as openai, anthropic, deepseek, local)"
             )
 
     for name, prof in profiles.items():
@@ -897,21 +927,6 @@ class Config:
             benchmark = None
         if benchmark and benchmark not in names:
             names.append(benchmark)
-        # Phase 4: the identity registry's names are added AFTER the legacy pair, so
-        # this can only resolve a name the legacy path could not — it cannot change
-        # which pricing row an already-resolvable name matches, and therefore cannot
-        # change a recorded cost.
-        try:
-            from . import model_identity as _mi
-            con = _mi.connect(db_path, ro=True)
-            try:
-                for name in _mi.canonical_names(None, model, con=con):
-                    if name not in names:
-                        names.append(name)
-            finally:
-                con.close()
-        except Exception:  # noqa: BLE001 — registry is optional
-            pass
         return names
 
     @staticmethod

@@ -116,10 +116,15 @@ class TestInferFromName:
     def test_known_names(self, name, expected):
         assert infer_provider_type(name) == expected
 
-    @pytest.mark.parametrize("name", ["", None, "openai", "anthropic", "mybox", "sparks"])
+    @pytest.mark.parametrize("name", ["", None, "mybox", "sparks"])
     def test_unknown_names_are_empty_not_guessed(self, name):
         """Inference is a shim, not a second source of truth: no match → ''."""
         assert infer_provider_type(name) == ""
+
+    def test_first_class_vendors_are_inferred(self):
+        assert infer_provider_type("openai") == "openai"
+        assert infer_provider_type("anthropic") == "anthropic"
+        assert infer_provider_type("ollama-local") == "ollama"
 
     def test_every_inferred_value_is_a_known_type(self):
         for name in ["opencode", "deepseek", "commandcode2", "local-sparks", "llamacpp"]:
@@ -135,11 +140,11 @@ class TestDeclaredWins:
         assert provider_type_of("x", {"type": "  LOCAL "}) == "local"
 
     def test_invalid_declared_type_falls_back_to_inference(self):
-        """A typo degrades to the old behaviour instead of an empty panel."""
-        assert provider_type_of("local-sparks", {"type": "locoal"}) == "local"
+        """An invalid slug degrades to inference instead of an empty panel."""
+        assert provider_type_of("local-sparks", {"type": "bad type!!"}) == "local"
 
     def test_invalid_declared_type_on_an_unknown_name_is_empty(self):
-        assert provider_type_of("mybox", {"type": "nonsense"}) == ""
+        assert provider_type_of("mybox", {"type": "bad type!!"}) == ""
 
     @pytest.mark.parametrize("entry", [None, {}, "not-a-dict", [], 7])
     def test_non_dict_entry_falls_back_to_inference(self, entry):
@@ -199,12 +204,12 @@ class TestValidation:
         }))
         assert problems == []
 
-    def test_unknown_type_is_reported(self):
+    def test_invalid_slug_type_is_reported(self):
         problems = validate_gateway_config(self._base({
-            "deepseek": {"type": "deepsek", "api_base": "https://x/v1", "models": []},
+            "deepseek": {"type": "bad type!!", "api_base": "https://x/v1", "models": []},
         }))
         assert len(problems) == 1
-        assert "deepsek" in problems[0] and "deepseek" in problems[0]
+        assert "bad type!!" in problems[0] and "deepseek" in problems[0]
 
     def test_non_string_type_is_reported(self):
         problems = validate_gateway_config(self._base({
@@ -344,9 +349,9 @@ class TestProviderWriteApi:
         assert "type" not in live_cfg.raw["providers"]["local-zgx"]
         assert ProviderTypeStore(live_cfg._engine).get("local-zgx") == "local"
 
-    def test_create_rejects_an_unknown_type_and_writes_nothing(self, live_cfg):
+    def test_create_rejects_an_invalid_slug_and_writes_nothing(self, live_cfg):
         h = ApiHandler().make(live_cfg, "/api/providers", "POST", {
-            "name": "bogus", "api_base": "https://x/v1", "models": [], "type": "llm"})
+            "name": "bogus", "api_base": "https://x/v1", "models": [], "type": "bad type!!"})
         h._serve_provider_create()
         assert ApiHandler.status_of(h) == 400
         assert "local" in ApiHandler.json_of(h)["error"]
@@ -376,9 +381,9 @@ class TestProviderWriteApi:
         # Empty clears the DB row → the provider is back to name inference.
         assert store.get("local-sparks") is None
 
-    def test_update_rejects_an_unknown_type(self, live_cfg):
+    def test_update_rejects_an_invalid_slug(self, live_cfg):
         h = ApiHandler().make(live_cfg, "/api/providers/deepseek", "PUT",
-                              {"type": "opencode-2", "api_base": "https://x/v1"})
+                              {"type": "bad type!!", "api_base": "https://x/v1"})
         h._serve_provider_update("deepseek")
         assert ApiHandler.status_of(h) == 400
         assert "type" not in live_cfg.raw["providers"]["deepseek"]

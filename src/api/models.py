@@ -105,31 +105,30 @@ class ProviderCredential(Base):
     updated_at = Column(String, nullable=False, default=lambda: datetime.now(timezone.utc).isoformat())
 
 
-#: The ONLY provider types the system recognises. Declared once, mirrored by the
-#: ``provider_types`` table's CHECK constraint and the Config/JS type axis, so a
-#: type can never drift between layers. `local` is a first-class type for a
-#: self-hosted engine — it has no billing API and renders its own panel.
-PROVIDER_TYPES = ("commandcode", "opencode", "deepseek", "local")
+#: Well-known provider types surfaced in the UI and vendor plugins. Any valid
+#: lowercase slug (e.g. ``groq``, ``mistral``, ``fireworks``) is also accepted
+#: by the store and database.
+PROVIDER_TYPES = (
+    "openai",
+    "anthropic",
+    "deepseek",
+    "openrouter",
+    "google",
+    "ollama",
+    "vllm",
+    "local",
+    "opencode",
+    "commandcode",
+    "custom",
+)
 
 
 class ProviderType(Base):
-    """The hard provider-type axis (alembic 029).
-
-    One row per configured provider, holding its **type** as a CHECK-constrained
-    column. This is what makes a provider's type a *type* and not some free-text
-    string in the gateway config blob: the DB refuses an unknown value, the
-    write path can only store one of the four, and every layer (UI, registry,
-    alert policy) reads the same row.
-
-    The row is the source of truth while it exists. A provider with no row is
-    inferred from its name (the compat shim for entries written before the
-    table was added); the row is what turns an *inferred* answer into a
-    *declared* hard one.
-    """
+    """Declared provider type per configured provider (alembic 029, generalized in 042)."""
     __tablename__ = "provider_types"
     __table_args__ = (
         CheckConstraint(
-            f"type IN {tuple(PROVIDER_TYPES)}",
+            "length(trim(type)) > 0",
             name="ck_provider_types_type",
         ),
     )
@@ -223,52 +222,6 @@ class ProviderHealth(Base):
     last_success = Column(String, nullable=True)  # ISO timestamp
     tripped_until = Column(Float, nullable=True)  # epoch seconds; None = not tripped / indefinite
     manual_override = Column(String, nullable=True)  # None | 'degraded' | 'dead'
-    updated_at = Column(String, nullable=False, default=lambda: datetime.now(timezone.utc).isoformat())
-
-
-class ModelCapability(Base):
-    """Per-task capability scores for model routing.
-
-    Populated from public benchmarks (LiveBench, Arena), runtime benchmark
-    runs (``lcp_benchmark``), and manual user entry (``manual``).
-
-    ``release_label`` names the VINTAGE of the scores in the row — which snapshot
-    they were read from, so that a newer snapshot supersedes an older one (e.g.
-    ``deepseek-v4-pro`` 2026-06-25 vs 2026-08-13). The registry's
-    ``active_release`` pins which vintage feeds the router; with nothing pinned,
-    the newest label for that model wins. ``None`` = unversioned/legacy.
-
-    It is NOT the model's release date, and must not be read as one: the
-    LiveBench values come from the LiveBench release they were read off, and the
-    LMArena ingest writes the leaderboard publish date. So a September model
-    legitimately carries the June release it was scored in — the label describes
-    the measurement, not the model.
-    """
-    __tablename__ = "model_capabilities"
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    model = Column(String, nullable=False, index=True)
-    task_type = Column(String, nullable=False, index=True)
-    score = Column(Float, nullable=False)  # 0.0–1.0 normalized
-    source = Column(String, nullable=False, default="livebench")  # livebench, arena, gateway_yaml (historical), lcp_benchmark, manual
-    benchmark_category = Column(String, nullable=True)  # raw LiveBench category (coding, math, etc.)
-    raw_score = Column(Float, nullable=True)  # original score before normalization (e.g. 70.0 out of 100)
-    release_label = Column(String, nullable=True, index=True)  # e.g. "2026-08-13"; None = unversioned/legacy
-    updated_at = Column(String, nullable=False, default=lambda: datetime.now(timezone.utc).isoformat())
-
-
-class SetupState(Base):
-    """First-run setup wizard progress.
-
-    One row per installable module step plus a ``wizard`` marker row that
-    records when the user skipped the wizard (status=skipped).
-    """
-    __tablename__ = "setup_state"
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    key = Column(String, unique=True, nullable=False, index=True)  # e.g. provider:deepseek, module:livebench, wizard
-    status = Column(String, nullable=False)  # done | skipped | failed | running
-    detail = Column(Text, nullable=True)
     updated_at = Column(String, nullable=False, default=lambda: datetime.now(timezone.utc).isoformat())
 
 
@@ -371,26 +324,17 @@ class RoutingDecision(Base):
     # conversation key is `conversation_id`. Stripped in simplify-lcp M7 (alembic 022).
 
 
-class RoutingJudgment(Base):
-    """Human judgment on a recorded routing decision.
-
-    One row per review of a ``routing_decisions`` row (verdict + expected task).
-    Accumulates into a labeled real-traffic dataset that can later seed
-    regression tests / classifier tuning.
-    """
-    __tablename__ = "routing_judgments"
+class AuditLog(Base):
+    """Control-plane change history (created natively on clean boot as well as via Alembic)."""
+    __tablename__ = "audit_logs"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    decision_id = Column(Integer, nullable=True, index=True)
-    profile = Column(String, nullable=False, default="")
-    task = Column(String, nullable=False, default="")
-    path = Column(String, nullable=True)
-    verdict = Column(String, nullable=False)  # correct | wrong | ambiguous
-    expected_task = Column(String, nullable=True)
-    note = Column(Text, nullable=True)
-    judged_at = Column(String, nullable=False,
-                       default=lambda: datetime.now(timezone.utc).isoformat(),
-                       index=True)
+    timestamp = Column(String, nullable=False)
+    user_id = Column(Integer, nullable=True)
+    team_id = Column(Integer, nullable=True)
+    action = Column(String, nullable=False)
+    detail = Column(Text, nullable=True)
+    ip_address = Column(String, nullable=True)
 
 
 # ── Engine + session factory ───────────────────────────────────────────────

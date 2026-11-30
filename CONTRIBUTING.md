@@ -1,82 +1,81 @@
-# Contributing to LCP
+# Contributing to `simple-lcp`
 
-Thanks for your interest! LCP is a self-hosted LLM gateway. This guide covers
-how to set up a dev environment, run tests, and open a good PR.
+Thanks for your interest! `simple-lcp` is a self-hosted, single-process LLM control plane backed by SQLite. This guide covers local development, testing, migrations, and opening a clean PR.
 
-## Development setup
+---
+
+## Development Setup
 
 ```bash
-# Clone
-git clone https://github.com/aunttwister/lcp.git
-cd lcp
+git clone https://github.com/aunttwister/simple-lcp.git
+cd simple-lcp
 
-# Create + activate the venv
-python -m venv .venv
-source .venv/bin/activate          # (Windows: .venv\Scripts\activate)
+python3 -m venv .venv
+source .venv/bin/activate
 
-# Install with dev dependencies
 pip install -e '.[dev]'
 ```
 
-## Running tests
+Run locally for development (throwaway anonymous admin mode — **never** use `LCP_ALLOW_ANONYMOUS_ADMIN=1` on any reachable host):
 
 ```bash
-# Full suite (804 tests)
-pytest
-
-# With coverage
-pytest --cov=src --cov-report=term-missing -q
-
-# A single file
-pytest tests/test_router.py -q
+COST_DB=/tmp/lcp-dev.db LCP_ALLOW_ANONYMOUS_ADMIN=1 python3 -m src.main
+# -> http://localhost:8734
 ```
 
-Keep the suite green and add tests for new behaviour. Target the existing
-coverage level (~94%) — if you add a feature, add tests that exercise it.
+---
 
-## Project layout
+## Verification Loop
 
-- `src/main.py` — entry point (boots config, DB, plugins, server)
-- `src/api/` — core: config, router, cost estimation, prompt cache, key
-  manager, alert manager, circuit breaker, credential store, plugins
-- `src/server/` — HTTP layer (`http.server`-based, no framework)
-- `src/ui/` — server-rendered dashboard (Jinja2 templates + static assets)
-- `src/api/cost_plugins/` — provider cost/balance/subscription plugins
-- `tests/` — pytest suite (unit + in-process handler tests)
+Run these checks before opening a PR:
 
-## Commit style
+```bash
+python3 -m pytest -x -q                  # fast iteration loop
+python3 -m pytest                        # full suite (2,918+ tests)
+python3 scripts/config-parity.py --seed  # validates SEED_CONFIG against live rules
+python3 -m alembic heads                 # must print exactly one head
+```
 
-We use [conventional commits](https://www.conventionalcommits.org/):
+- Every behaviour change needs a test. Resolve contradicting old tests rather than ignoring or disabling them.
+- Do not pin collection counts or route-table sizes as assertions — assert the property, not the cardinality.
+- UI pages are server-rendered HTML + inline JS: exercise the rendered route as an authenticated admin and confirm HTTP 200 with real content.
 
-- `feat:` — new feature
-- `fix:` — bug fix
-- `ui:` — dashboard / front-end change
-- `docs:` — documentation
-- `chore:` — housekeeping (no behaviour change)
-- `refactor:` — behaviour-preserving code change
-- `ci:` — CI / tooling
-- `test:` — tests
+---
 
-Example: `fix: include upstream error body in 401/403 auth failures`
+## Project Layout
 
-## Opening a PR
+- `src/main.py` — entry point (fail-closed auth, SQLite schema init, Component Runtime)
+- `src/api/` — core gateway logic (`config`, `models`, `request_pipeline`, `router`, `smart_routing`, `wire_anthropic`, `circuit_breaker`, `key_manager`, `credential_store`, `cost_estimator`, `alert_manager`, `conv_store`, `evidence_export`)
+- `src/server/` — stdlib `http.server` layer (`handler.py`, `router.py`, and entity-owned endpoint mixins under `src/server/api/`)
+- `src/ui/` — Jinja2 server-rendered dashboard (`pages.py`, `dashboard.py`, `templates/jinja/`)
+- `alembic/versions/` — SQLite schema migrations (single linear head)
+- `tests/` — pytest suite (unit + in-process HTTP handler tests)
 
-1. Branch from `main` (e.g. `feat/rate-limiter`).
-2. Make small, focused changes with clear commit messages.
-3. Run `pytest` locally — everything must pass.
-4. Update `README.md` if user-facing behaviour or endpoints change.
-5. Open the PR against `main` with a short description of what/why.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [AGENTS.md](AGENTS.md) for architectural invariants.
 
-## Style
+---
 
-- Python 3.11+, stdlib-first where reasonable.
-- Follow the existing structure: config is DB-backed (seeded from
-  `src/api/config.py` → `SEED_CONFIG`), providers are added via the dashboard
-  (encrypted credential store), not new env vars or a YAML file.
-- Log with `structlog` (structured key/value pairs) rather than `print`.
+## Commit Style
 
-## Reporting issues / security
+Use [Conventional Commits](https://www.conventionalcommits.org/) with a factual rationale naming what was measured/verified:
 
-- Feature requests and bugs → GitHub Issues (see templates).
-- Security vulnerabilities → see [SECURITY.md](SECURITY.md). Do **not** file
-  them as public issues.
+`type(scope): what changed and why the change is correct`
+
+Types: `feat`, `fix`, `ui`, `docs`, `refactor`, `test`, `chore`, `ci`.
+
+---
+
+## Code Guidelines
+
+- Python 3.11+, stdlib-first. Do not add an external service (Postgres, Redis, etc.) when SQLite suffices.
+- Configuration is DB-backed (`settings` table, seeded from `src/api/config.py` `SEED_CONFIG`).
+- Every operator-supplied URL that the server fetches must pass through `_validate_api_base_destination` (SSRF guard).
+- Log with `structlog` structured key/value events rather than `print`.
+- Never commit real host paths, `.env`, `host-paths.env`, `.env.*-oidc`, or API keys.
+
+---
+
+## Issues & Security
+
+- Feature requests and bugs → GitHub Issues.
+- Security vulnerabilities → follow [SECURITY.md](SECURITY.md) (private reporting only).

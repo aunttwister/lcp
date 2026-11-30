@@ -49,8 +49,8 @@ def cfg():
 
 
 def _page(cfg, engine):
-    from src.ui.render import render_page
-    return render_page("pages/alerts.html", cfg, engine, active_page="alerts")
+    from src.ui.pages import render_spend_page
+    return render_spend_page(cfg, engine, {"tab": "alerts"})
 
 
 def _rules(css: str, selector: str) -> str:

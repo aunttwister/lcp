@@ -206,19 +206,17 @@ def test_activity_overview_urls_redirect_home(temp_db, config):
         DashboardEndpoints._serve_activity_page(h)
         assert sent and sent[0] == want, (path, sent)
 
-    # A BARE /activity renders the Activity page (default tab: logs) — it is
-    # the sidebar's own link and must not bounce to the homepage.
+    # Bare /activity redirects cleanly into the unified Traffic page.
     h = DashboardEndpoints.__new__(DashboardEndpoints)
     h.path = "/activity"
-    bodies = []
-    h._redirect = lambda loc, code=302: (_ for _ in ()).throw(
-        AssertionError("bare /activity must not redirect"))
+    sent_bare = []
+    h._redirect = lambda loc, code=302: sent_bare.append(loc)
     h._qs = lambda: {}
-    h._send_html = lambda body: bodies.append(body)
+    h._send_html = lambda body: None
     h.config, h.engine = config, engine
     h._host_headers = lambda: {"Host": "t:8734"}
     DashboardEndpoints._serve_activity_page(h)
-    assert bodies, "bare /activity must render"
+    assert sent_bare == ["/traffic?tab=requests"]
 
 
 def test_legacy_dashboard_redirects_home():

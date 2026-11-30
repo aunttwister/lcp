@@ -214,8 +214,8 @@ class TestInvalidJsonBody:
         ("_serve_settings_update_api", ()),
         ("_serve_routing_policy_api", ()),
         ("_serve_routing_rules_api", ()),
-        ("_serve_capability_manual_api", ()),
-        ("_serve_registry_upsert_api", ()),
+        ("_serve_smart_routing_classifier_api", ()),
+        ("_serve_smart_routing_profile_api", ()),
     ])
     def test_invalid_json_returns_400(self, temp_db, method_name, args):
         h = self._h(temp_db)

@@ -232,37 +232,20 @@ def _extract_health(conn: sqlite3.Connection) -> tuple[bytes, int]:
 
 
 def _extract_model_registry(conn: sqlite3.Connection) -> tuple[bytes, int]:
-    """Logical model → provider mapping + capability scores + release label.
-
-    Left join: a registry row with no capability rows still appears (with
-    empty capability columns) so the pack is complete against the registry.
-    """
+    """Export observed (provider, model) pairs from request history."""
     header = ["logical_name", "provider_mappings", "active_release",
               "task_type", "score", "source", "benchmark_category",
               "release_label"]
     rows_out: list[list] = []
-    if _table_exists(conn, "mi_models") and _table_exists(conn, "mi_model_names"):
-        cap = ("model_capabilities" if _table_exists(conn, "model_capabilities")
-               else None)
-        # provider_mappings is assembled from mi_model_names (the normalisation
-        # table) as a JSON object, keeping this export's column shape identical.
-        pm = ("(SELECT json_group_object(s.slug, n.name) FROM mi_model_names n"
-              " JOIN mi_sources s ON s.source_id = n.source_id"
-              " WHERE n.model_id = m.model_id AND s.kind = 'provider_endpoint')")
-        if cap:
-            rows = conn.execute(
-                f"SELECT m.slug, COALESCE({pm}, '{{}}'), m.active_release, c.task_type,"
-                " c.score, c.source, c.benchmark_category, c.release_label"
-                " FROM mi_models m LEFT JOIN model_capabilities c"
-                " ON c.model = COALESCE(m.benchmark_key, m.slug)"
-                " ORDER BY m.slug, c.id"
-            ).fetchall()
-        else:
-            rows = [(r[0], r[1], r[2], None, None, None, None, None)
-                    for r in conn.execute(
-                        f"SELECT m.slug, COALESCE({pm}, '{{}}'), m.active_release"
-                        " FROM mi_models m ORDER BY m.slug")]
-        rows_out = [list(r) for r in rows]
+    if _table_exists(conn, "requests"):
+        by_model: dict[str, dict[str, str]] = {}
+        for provider, model in conn.execute(
+            "SELECT DISTINCT provider, model FROM requests"
+            " WHERE model IS NOT NULL AND model != '' ORDER BY model, provider"
+        ):
+            by_model.setdefault(model, {})[provider or ""] = model
+        for model, pmap in sorted(by_model.items()):
+            rows_out.append([model, json.dumps(pmap, sort_keys=True), None, None, None, None, None, None])
     return _csv_bytes(header, rows_out), len(rows_out)
 
 

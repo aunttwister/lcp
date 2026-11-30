@@ -4,8 +4,8 @@ Every command marked `[VERIFIED]` was executed against a clean copy of this repo
 output checked. Anything unmarked is expected but unmeasured — treat it as a hypothesis and verify
 before relying on it.
 
-If you are an AI agent rather than a person, read `AGENTS.md` as well: it carries the rules for
-changing this code (test suite, commit format, UI verification) that this file leaves out.
+If you are an AI agent rather than a person, read `AGENTS.md` (rules for modifying code) and
+`docs/AGENT_SETUP_GUIDE.md` (step-by-step playbook for provisioning `simple-lcp` for your owner).
 
 ---
 
@@ -92,11 +92,35 @@ the volume. The container runs. But that key both encrypts the stored provider c
 derives the admin session-cookie signing key, so losing it means every stored credential must be
 re-entered and every session is invalidated.
 
+### Native Python / `systemd --user` (zero Docker)
+
+`[VERIFIED]` `src/main.py` initializes all 14 SQLite tables natively on boot (~37 ms startup) so
+you can run `simple-lcp` directly on a Linux workstation, mini-PC, or Omarchy desktop without
+Docker:
+
+```bash
+python3 -m venv ~/.local/share/simple-lcp/venv
+~/.local/share/simple-lcp/venv/bin/pip install .
+mkdir -p ~/.local/share/simple-lcp/data ~/.config/simple-lcp
+
+# Write secrets to ~/.config/simple-lcp/env (chmod 600):
+#   COST_DB=/home/<user>/.local/share/simple-lcp/data/costs.db
+#   LISTEN_PORT=8734
+#   LCP_ADMIN_TOKEN=<64-hex>
+#   LCP_SECRET_KEY=<urlsafe-32>
+set -a; source ~/.config/simple-lcp/env; set +a
+~/.local/share/simple-lcp/venv/bin/python -m src.main
+```
+
+See `docs/AGENT_SETUP_GUIDE.md` §2 for a ready-to-use `systemd --user` service unit and §4 for
+Quickshell / Waybar polling via `GET /api/status/bar`.
+
 ### Log in
 
 `http://localhost:8734/admin`, and enter the `LCP_ADMIN_TOKEN` value. There is no username field
 and no default password. `[VERIFIED]` a successful login sets an `lcp_admin` cookie and redirects
-to `/`, after which all eight pages return 200.
+to `/`, after which all six primary pages (`/`, `/traffic`, `/spend`, `/profiles`, `/providers`,
+`/settings`) return 200.
 
 ---
 
@@ -228,8 +252,9 @@ facts rather than inventing:
 - **Secrets** come from the environment/secret store: `LCP_ADMIN_TOKEN`, `LCP_SECRET_KEY`,
   `LCP_EVIDENCE_SIGNING_KEY` if evidence export is used. `LCP_SECRET_KEY` must be stable across
   restarts.
-- **Optional build args:** `WITH_ROUTER=1` (~400 MB, fastembed/ONNX), `WITH_MEMORY=1` (LanceDB),
-  `WITH_BENCH=1` (LiveBench, large). Leave all three `0` unless asked.
+- **Optional build args:** `WITH_MEMORY=1` (LanceDB + fastembed for per-profile semantic memory).
+  Leave `0` unless needed. Smart Routing uses your configured upstream/local provider model and
+  needs no extra image dependencies.
 
 ---
 
@@ -259,9 +284,12 @@ facts rather than inventing:
   online form; `cp` of a live SQLite file can capture a torn write.
 - **Do not run `docker compose down -v`** on a deployment you want to keep — `-v` deletes the
   volumes, which is the entire database.
-- **Upgrading:** `git pull && docker compose -f … up -d --build`. Migrations run on start. Read
-  `CHANGELOG.md` first; a migration that is not backwards-compatible will need the database backed
-  up before the pull.
+- **Upgrading (including pre-042 → 042):** Take an online backup first
+  (`sqlite3 "$LCP_HOST_DATA_DIR/costs.db" ".backup $LCP_HOST_DATA_DIR/costs.db.pre-upgrade.bak"`),
+  then `git pull && docker compose -f … up -d --build`. Migrations run on start. Alembic `042` is
+  one-way (it drops 23 retired benchmark/MDM tables and generalizes `provider_types`), so keep the
+  pre-upgrade backup for rollback. Profiles that used legacy Arena/Intent routing safely default to
+  `static` until you select `Smart Provider` or `Auto Tier` in the UI.
 - **Rebuilding does not require `down`.** `up -d --build` recreates in place; on a deployment that
   is also serving your own inference, `down` is the difference between a few seconds and an outage.
 
