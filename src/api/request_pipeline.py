@@ -957,7 +957,27 @@ ANTHROPIC_WIRE = "anthropic"
 AGY_ACP_WIRE = "agy_acp"
 
 
-def _select_wire_format(provider_cfg: dict, body: dict) -> str:
+def _provider_row(provider_cfg: dict, config: Any = None) -> dict:
+    """The provider's own config entry, or ``{}``.
+
+    The ``provider_cfg`` handed to ``forward_request`` is a CHAIN STEP
+    (``{provider, model, base_url, first_byte_timeout}``): it does NOT carry the
+    provider row's settings. Anything configured per provider — ``wire``,
+    ``interactive_only``, limits — has to be read from ``config.providers[name]``
+    or it never reaches the wire. Same trap, same remedy as
+    ``_upstream_read_timeout``.
+    """
+    name = provider_cfg.get("provider") if isinstance(provider_cfg, dict) else None
+    if not name or config is None:
+        return {}
+    providers = getattr(config, "providers", None)
+    if providers is None:
+        providers = (getattr(config, "raw", None) or {}).get("providers")
+    row = (providers or {}).get(name)
+    return row if isinstance(row, dict) else {}
+
+
+def _select_wire_format(provider_cfg: dict, body: dict, config: Any = None) -> str:
     """Pick the wire format for this hop.
 
     An explicit ``wire`` key on the provider step wins (``anthropic``/``messages``
@@ -969,6 +989,10 @@ def _select_wire_format(provider_cfg: dict, body: dict) -> str:
     historical behavior.
     """
     override = provider_cfg.get("wire") if isinstance(provider_cfg, dict) else None
+    if not override:
+        # Fall back to the provider ROW: a UI preset stores "wire": "agy_acp"
+        # there, and chain steps never repeat it.
+        override = _provider_row(provider_cfg, config).get("wire")
     if isinstance(override, str):
         value = override.strip().lower()
         if value in ("anthropic", "messages", "anthropic_messages", "anthropic_messages_api"):
@@ -1099,7 +1123,7 @@ def forward_request(provider_cfg: dict, body: dict, config, session_id: str | No
     # to the pre-Anthropic implementation (same URL, same headers in the same
     # order, same payload) — production risk has to be confined to the new
     # branch. tests/test_wire_anthropic.py asserts exactly that.
-    wire = _select_wire_format(provider_cfg, body)
+    wire = _select_wire_format(provider_cfg, body, config)
     anthropic_wire = wire == ANTHROPIC_WIRE
     wire_model = body.get("model") or provider_cfg.get("model") or ""
 
@@ -1109,7 +1133,9 @@ def forward_request(provider_cfg: dict, body: dict, config, session_id: str | No
         # caller's headers ride along because the interactive gate reads them
         # (X-LCP-Interactive); nothing else about them reaches agy.
         from .wire_agy_acp import forward_agy_acp
-        return forward_agy_acp(provider_cfg, body, headers=headers,
+        # interactive_only lives on the provider row, never on the step.
+        acp_cfg = {**_provider_row(provider_cfg, config), **provider_cfg}
+        return forward_agy_acp(acp_cfg, body, headers=headers,
                                read_timeout=_upstream_read_timeout(provider_cfg, config))
 
     if anthropic_wire:
