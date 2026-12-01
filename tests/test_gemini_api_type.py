@@ -267,3 +267,23 @@ def test_the_form_explains_the_selected_type():
     for phrase in ("Subscription — signs in a Google account",
                    "API key — Google AI Studio key over HTTP"):
         assert phrase in html, phrase
+
+
+def test_gemini_api_is_a_toggleable_vendor():
+    """It must be enableable at all, or the plugin never instantiates and no
+    preset is published — which is exactly how the first cut failed its own gate.
+
+    The saved enable-list is authoritative by design (an explicit list is exactly
+    what is on), so a pre-existing row MUST be given the name explicitly rather
+    than having it folded in behind the operator's back. The cut script does that.
+    """
+    from src.api.plugin_toggles import OPTIONAL_PLUGINS, DESCRIPTIONS
+    assert "gemini_api" in OPTIONAL_PLUGINS
+    assert DESCRIPTIONS.get("gemini_api")
+
+
+def test_gemini_api_needs_no_binary_provisioning():
+    """Enabling it must not trigger a 280 MB download; only `gemini` does."""
+    from src.api.plugin_toggles import TOOL_FOR_PLUGIN
+    assert "gemini_api" not in TOOL_FOR_PLUGIN
+    assert TOOL_FOR_PLUGIN.get("gemini") == "agy"
