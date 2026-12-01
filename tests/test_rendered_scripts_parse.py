@@ -55,6 +55,12 @@ def _pages():
 PAGES = [
     ("/", lambda c, e: _pages().render_home_page(c, e, {"Host": "test:8734"})),
     ("/models", lambda c, e: _pages().render_models_page(c, e, {})),
+    # /providers became its own page on 2026-11-25 (CUR-358) and was NOT added
+    # here, so it was the one page whose scripts nothing checked. A broken
+    # `editProvider` (missing `;` before an appended call) shipped through a
+    # green suite on 2026-12-01 and made the whole page inert — every button in
+    # the block dead while /health answered 200. Any new page belongs here.
+    ("/providers", lambda c, e: _pages().render_providers_page(c, e, {})),
     ("/profiles", lambda c, e: _pages().render_profiles_page(c, e, {})),
     ("/activity", lambda c, e: _pages().render_activity_page(c, e, {}, {"Host": "test:8734"})),
     ("/usage", lambda c, e: _pages().render_usage_page(c, e, {})),
@@ -93,3 +99,25 @@ def test_every_script_block_on_every_page_parses(cfg, engine, label, render, tmp
         "%s serves %d script block(s) a browser cannot parse — the whole block is dead, "
         "not just the broken line: %s" % (label, len(broken), "; ".join(broken))
     )
+
+
+def test_discover_is_not_blocked_by_a_blank_api_base_for_a_subscription():
+    """The client guard must not pre-empt the server's plugin path.
+
+    "Discover models" refused to send anything without an api_base, so the
+    server-side subscription branch (which needs no URL at all) was unreachable
+    from the UI — the operator's own words: "nothing in provider config can be
+    done without api base".
+    """
+    c = MagicMock()
+    c.providers = {"gemini-sub": {"type": "gemini", "api_base": "",
+                                  "models": ["gemini-4-neon"]}}
+    c.profiles = {}
+    c.server = {"port": 8734}
+    html = _pages().render_providers_page(c, None, {})
+    assert "if(!base&&!_provIsSubscription())" in html, (
+        "the api_base guard is unconditional again — a gemini subscription "
+        "cannot discover its models from the form"
+    )
+    # and the escape hatch has to exist for it to be reachable
+    assert "function _provIsSubscription()" in html

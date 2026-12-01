@@ -26,6 +26,106 @@ const escC = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&l
 // ONE tab's markup is emitted, so an unguarded `loadProviderHealth()` anywhere else
 // would poll an element that is not in the document and fail silently on every read.
 function $t(fn){ try { fn(); } catch (e) { if (window.console) console.error('providers init:', e); } }
+// ── per-provider Google sign-in (gemini subscriptions) ─────────────────────
+// The sign-in belongs to a PROVIDER, not the deployment: that is what lets a
+// second Gemini subscription exist with its own Google account. Every call is
+// addressed by provider name, so two sign-ins never cross.
+function _provIsSubscription(){
+  var t=document.getElementById('provType');
+  return !!(t && (t.value||'').toLowerCase()==='gemini');
+}
+function refreshProviderIdentity(){
+  var box=document.getElementById('provIdentity');
+  if(!box) return;
+  var name=document.getElementById('provName').value.trim();
+  if(!_provIsSubscription()){
+    box.style.display='none';
+    var _u=document.getElementById('provUrl');
+    if(_u){_u.disabled=false;_u.placeholder='https://api.openai.com/v1'}
+    return;
+  }
+  // The field is closed as soon as the TYPE says subscription — including on ADD,
+  // before Save. It used to be closed only while editing an existing row, so
+  // adding a second subscription offered an editable URL again: the exact field
+  // whose leftover value sent the probe to an HTTP endpoint (found on prod).
+  var _urlNew=document.getElementById('provUrl');
+  if(_urlNew){_urlNew.value='';_urlNew.disabled=true;_urlNew.placeholder='not used — this provider has no HTTP endpoint'}
+  if(!_editingProvider||!_editingProvider.length){
+    // No row yet, so there is nothing to sign in. Say so instead of a silent
+    // empty panel: the sign-in lives in the provider's own directory and that
+    // directory is created by Save.
+    box.style.display='';
+    var _st=document.getElementById('provIdentityState');
+    if(_st){_st.textContent='save first';_st.className='sc-pill'}
+    var _bd=document.getElementById('provIdentityStatus');
+    if(_bd){_bd.textContent='Sign-in is per subscription. Save this provider, then Edit it to sign in its own Google account.'}
+    var _lg=document.getElementById('provIdentityLogin');
+    if(_lg&&_lg.style)_lg.style.display='none';
+    return;
+  }
+  box.style.display='';
+  // A subscription has no HTTP endpoint: the field is disabled and cleared, so
+  // "missing api_base" cannot lure anyone into typing a URL (the operator did
+  // exactly that, and the URL then produced a bogus 401 "Authentication
+  // failed" instead of using the Google sign-in).
+  var _url=document.getElementById('provUrl');
+  if(_url){_url.value='';_url.disabled=true;_url.placeholder='not used — this provider has no HTTP endpoint'}
+  var st=document.getElementById('provIdentityState');
+  st.textContent='checking…'; st.className='sc-pill';
+  api('GET','/api/providers/'+encodeURIComponent(name)+'/identity').then(function(d){
+    if(d.error){st.textContent='error';st.className='sc-pill';document.getElementById('provIdentityStatus').textContent=d.error;return}
+    var signed=!!d.signed_in, inst=d.tools&&d.tools.installed;
+    st.textContent=signed?'signed in':(inst?'not signed in':'binary missing');
+    st.className='sc-pill'+(signed?' on':'');
+    renderProviderLogin(d.login||{});
+    var bits=[];
+    if(d.tools) bits.push(d.tools.installed?('agy '+(d.tools.version||'installed')):'agy not installed for this provider');
+    bits.push('credential dir: '+d.home);
+    document.getElementById('provIdentityStatus').textContent=bits.join(' · ');
+  }).catch(function(){st.textContent='error';st.className='sc-pill'});
+}
+function renderProviderLogin(login){
+  var st=(login&&login.state)||'idle';
+  var show=(st==='pending'||st==='failed'||st==='submitting');
+  document.getElementById('provIdentityUrlRow').style.display=show?'':'none';
+  document.getElementById('provIdentityCodeRow').style.display=show?'':'none';
+  var u=document.getElementById('provIdentityUrl');
+  if(login&&login.url){u.href=login.url;u.textContent='Open Google sign-in ↗'}
+  else if(show){u.href='#';u.textContent='no URL yet — try again'}
+  var sup=document.getElementById('provIdentitySubmit');
+  if(sup) sup.disabled=(st==='submitting');
+  if(login&&login.detail) document.getElementById('provIdentityStatus').textContent=login.detail;
+}
+function providerIdentityStart(){
+  var name=document.getElementById('provName').value.trim();
+  if(!name){alert('Name the provider first (e.g. gemini-sub2)');return}
+  if(!_editingProvider){alert('Save the provider once, then sign in — the sign-in is stored per provider');return}
+  var s=document.getElementById('provIdentityStatus');
+  s.textContent='provisioning agy for this provider and starting sign-in…';
+  api('POST','/api/providers/'+encodeURIComponent(name)+'/identity/login',{}).then(function(d){
+    if(d.error){s.textContent=d.error;return}
+    renderProviderLogin(d);
+    if(d.url){s.textContent='Open the link above, sign in, then paste the code below.'}
+  });
+}
+function providerIdentitySubmit(){
+  var name=document.getElementById('provName').value.trim();
+  var code=document.getElementById('provIdentityCode').value.trim();
+  var s=document.getElementById('provIdentityStatus');
+  if(!code){s.textContent='Paste the code (or the full redirect URL) first.';return}
+  s.textContent='verifying…';
+  api('POST','/api/providers/'+encodeURIComponent(name)+'/identity/code',{code:code}).then(function(d){
+    if(d.ok){s.textContent='signed in — this provider now serves its own Google account.';document.getElementById('provIdentityCode').value='';refreshProviderIdentity()}
+    else{s.textContent=d.error||'the code did not verify'}
+  });
+}
+function providerIdentityCancel(){
+  var name=document.getElementById('provName').value.trim();
+  api('POST','/api/providers/'+encodeURIComponent(name)+'/identity/cancel',{}).then(function(){
+    document.getElementById('provIdentityStatus').textContent='sign-in cancelled.';
+    refreshProviderIdentity();
+  });
+}
 {% endraw %}</script>
 {% endif %}
 
@@ -36,11 +136,34 @@ var _selectedModels=[];
 var _editingProvider=null; // original provider name when editing (rename source)
 var _discoverPlan=null; // {id, status, error} from /api/providers/discover for commandcode
 
+// Keep the sign-in panel honest about the CURRENT type selection: an API
+// vendor has no Google sign-in to offer, a subscription has nothing else.
+document.addEventListener('change',function(ev){
+  if(ev.target && ev.target.id==='provType' && typeof refreshProviderIdentity==='function'){
+    refreshProviderIdentity();
+  }
+});
 function loadPresets(){api('GET','/api/providers/presets').then(function(d){var s=document.getElementById('provPreset');Object.keys(d.presets||{}).forEach(function(k){s.innerHTML+='<option value="'+k+'">'+k+'</option>'})})}
 
-function loadPreset(){var k=document.getElementById('provPreset').value;if(!k)return;showAddProvForm();api('GET','/api/providers/presets').then(function(d){var p=(d.presets||{})[k];if(!p)return;document.getElementById('provName').value=k;document.getElementById('provUrl').value=p.api_base||'';var _ts=document.getElementById('provType');if(_ts)_ts.value=((typeof providerTypeOf==='function')?providerTypeOf(k):'');_selectedModels=[];renderSelected();refreshTestModelOptions();document.getElementById('provSaveBtn').disabled=false})}
+function loadPreset(){var k=document.getElementById('provPreset').value;if(!k)return;showAddProvForm();api('GET','/api/providers/presets').then(function(d){var p=(d.presets||{})[k];if(!p)return;
+  // A preset name is only a DEFAULT: a second subscription of the same vendor
+  // must not overwrite the first, so pick the first free name (gemini, gemini2,
+  // gemini3, ...) from the providers already configured.
+  api('GET','/api/providers').then(function(cfg){
+    var taken=Object.keys((cfg&&cfg.providers)||{});
+    var nm=k, i=1;
+    while(taken.indexOf(nm)!==-1){i=i+1;nm=k+i}
+    document.getElementById('provName').value=nm;var _urlE=document.getElementById('provUrl');_urlE.disabled=false;_urlE.placeholder='https://api.openai.com/v1';_urlE.value=p.api_base||'';var _ts=document.getElementById('provType');
+    // The preset KEY is the vendor name, and for a subscription that is also the
+    // TYPE ("gemini (subscription)"). providerTypeOf() only knows CONFIGURED
+    // providers, so it answered '' for a provider that does not exist yet and
+    // the form silently fell back to an untyped provider — which then took the
+    // HTTP path and could never be tested. Prefer the explicit preset type, then
+    // the configured type, then the key itself.
+    if(_ts){_ts.value=(p.type||((typeof providerTypeOf==='function')?providerTypeOf(k):'')||k);}
+    if(typeof refreshProviderIdentity==='function')refreshProviderIdentity();_selectedModels=[];renderSelected();refreshTestModelOptions();document.getElementById('provSaveBtn').disabled=false})})}
 
-function showAddProvForm(){document.getElementById('provForm').style.display='block';document.getElementById('provName').value='';document.getElementById('provUrl').value='';document.getElementById('provKeyVal').value='';var _msC=document.getElementById('provMaxStreams');if(_msC)_msC.value='';var _rtC=document.getElementById('provReadTimeout');if(_rtC)_rtC.value='';var _ts=document.getElementById('provType');if(_ts)_ts.value='';_selectedModels=[];_allDiscovered=[];_discFilter='';_discoverPage=0;_discoverPlan=null;_focusSearch=false;_editingProvider=null;renderSelected();refreshTestModelOptions();document.getElementById('testResult').style.display='none';document.getElementById('discoveryResult').style.display='none';document.getElementById('provSaveBtn').disabled=true}
+function showAddProvForm(){document.getElementById('provForm').style.display='block';document.getElementById('provName').value='';document.getElementById('provUrl').value='';document.getElementById('provKeyVal').value='';var _msC=document.getElementById('provMaxStreams');if(_msC)_msC.value='';var _rtC=document.getElementById('provReadTimeout');if(_rtC)_rtC.value='';var _ts=document.getElementById('provType');if(_ts)_ts.value='';var _urlR=document.getElementById('provUrl');if(_urlR){_urlR.disabled=false;_urlR.placeholder='https://api.openai.com/v1';}_selectedModels=[];_allDiscovered=[];_discFilter='';_discoverPage=0;_discoverPlan=null;_focusSearch=false;_editingProvider=null;renderSelected();refreshTestModelOptions();document.getElementById('testResult').style.display='none';document.getElementById('discoveryResult').style.display='none';document.getElementById('provSaveBtn').disabled=true}
 
 function hideAddProvForm(){document.getElementById('provForm').style.display='none'}
 
@@ -61,10 +184,16 @@ var _focusSearch = false; // set when re-render was caused by typing in the filt
 function discoverModels(){
   var base=document.getElementById('provUrl').value.trim();
   var name=document.getElementById('provName').value.trim();
-  if(!base){alert('Enter API Base URL first');return}
+  // A subscription provider has no URL to discover from — the catalogue comes
+  // from the agy binary under this provider's sign-in. Blocking here (before the
+  // request) made the server-side plugin path unreachable from the UI, which is
+  // exactly the "nothing in provider config can be done without api base"
+  // complaint. An empty base is therefore allowed to reach the server, which
+  // answers with either the catalogue or "not signed in".
+  if(!base&&!_provIsSubscription()){alert('Enter API Base URL first');return}
   var el=document.getElementById('discoveryResult');
   el.style.display='block';el.innerHTML='<div style="font-size:0.75rem;color:hsl(var(--amber-fg))">Discovering models...</div>';
-  api('POST','/api/providers/discover',{api_base:base,provider:name}).then(function(d){
+  api('POST','/api/providers/discover',{api_base:_provIsSubscription()?'':base,provider:name}).then(function(d){
     if(!d.ok){el.innerHTML='<div style="font-size:0.75rem;color:hsl(var(--red-fg))">Failed: '+(d.error||'HTTP '+d.status)+'</div>';return}
     _allDiscovered = d.models || [];
     _discoverPlan = {id:d.plan_id||null, status:d.plan_status||null, error:d.plan_error||null};
@@ -148,15 +277,20 @@ function filterDiscovered(){ _discFilter = (document.getElementById('modelSearch
 
 function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
 
-function testProvider(){var r=document.getElementById('testResult');r.style.display='block';r.textContent='Testing...';r.style.color='hsl(var(--amber-fg))';var name=document.getElementById('provName').value.trim();var msel=document.getElementById('provTestModel');var model=msel&&msel.value?msel.value:(_selectedModels[0]||'default');api('POST','/api/providers/test',{api_base:document.getElementById('provUrl').value,provider:name,model:model}).then(function(d){if(d.ok){r.textContent='Connected — model: '+d.model;r.style.color='hsl(var(--green-fg))';document.getElementById('provSaveBtn').disabled=false}else{var msg=d.error||('HTTP '+(d.status||'?')+' failed');var hint='';if(d.code==='MODEL_NOT_IN_PLAN'||d.code==='permission_error'){hint='<div style="margin-top:0.25rem;font-size:0.6875rem;color:hsl(var(--muted-foreground))">This model isn\u2019t covered by your current plan \u2014 pick another model, upgrade, or use extra on-demand usage.</div>'}else if(d.code==='unsupported_model'){hint='<div style="margin-top:0.25rem;font-size:0.6875rem;color:hsl(var(--muted-foreground))">This model uses the Anthropic /provider/v1/messages shape \u2014 it can\u2019t be reached via /chat/completions.</div>'}r.innerHTML=msg+hint;r.style.color='hsl(var(--red-fg))'}})}
+function testProvider(){var r=document.getElementById('testResult');r.style.display='block';r.textContent='Testing...';
+  // A subscription has no HTTP endpoint: send an EMPTY base so the server takes
+  // its plugin path instead of probing a URL that cannot answer. Whatever the
+  // form still shows (a preset's placeholder URL) must not turn a Google
+  // sign-in into a bogus "Authentication failed" 401.
+  var _subscription=_provIsSubscription();r.style.color='hsl(var(--amber-fg))';var name=document.getElementById('provName').value.trim();var msel=document.getElementById('provTestModel');var model=msel&&msel.value?msel.value:(_selectedModels[0]||'default');api('POST','/api/providers/test',{api_base:_subscription?'':document.getElementById('provUrl').value,provider:name,model:model}).then(function(d){if(d.ok){r.textContent='Connected — model: '+d.model;r.style.color='hsl(var(--green-fg))';document.getElementById('provSaveBtn').disabled=false}else{var msg=d.error||('HTTP '+(d.status||'?')+' failed');var hint='';if(d.code==='MODEL_NOT_IN_PLAN'||d.code==='permission_error'){hint='<div style="margin-top:0.25rem;font-size:0.6875rem;color:hsl(var(--muted-foreground))">This model isn\u2019t covered by your current plan \u2014 pick another model, upgrade, or use extra on-demand usage.</div>'}else if(d.code==='unsupported_model'){hint='<div style="margin-top:0.25rem;font-size:0.6875rem;color:hsl(var(--muted-foreground))">This model uses the Anthropic /provider/v1/messages shape \u2014 it can\u2019t be reached via /chat/completions.</div>'}r.innerHTML=msg+hint;r.style.color='hsl(var(--red-fg))'}})}
 
-function editProvider(name){_editingProvider=name;api('GET','/api/providers').then(function(d){var p=(d.providers||{})[name];if(!p)return;showAddProvFormForEdit();document.getElementById('provName').value=name;document.getElementById('provUrl').value=p.api_base||'';document.getElementById('provKeyVal').value='';var _msEl=document.getElementById('provMaxStreams');if(_msEl)_msEl.value=(p.max_streams==null?'':String(p.max_streams));var _rtEl=document.getElementById('provReadTimeout');if(_rtEl)_rtEl.value=(p.read_timeout_s==null?'':String(p.read_timeout_s));var tsel=document.getElementById('provType');if(tsel)tsel.value=p.type_declared?(p.type||''):'';_selectedModels=(p.models||[]).slice();_allDiscovered=[];_discFilter='';_discoverPage=0;_discoverPlan=null;renderSelected();refreshTestModelOptions();document.getElementById('provSaveBtn').disabled=false})}
+function editProvider(name){_editingProvider=name;api('GET','/api/providers').then(function(d){var p=(d.providers||{})[name];if(!p)return;showAddProvFormForEdit();document.getElementById('provName').value=name;document.getElementById('provUrl').value=p.api_base||'';document.getElementById('provKeyVal').value='';var _msEl=document.getElementById('provMaxStreams');if(_msEl)_msEl.value=(p.max_streams==null?'':String(p.max_streams));var _rtEl=document.getElementById('provReadTimeout');if(_rtEl)_rtEl.value=(p.read_timeout_s==null?'':String(p.read_timeout_s));var tsel=document.getElementById('provType');if(tsel)tsel.value=p.type_declared?(p.type||''):'';_selectedModels=(p.models||[]).slice();_allDiscovered=[];_discFilter='';_discoverPage=0;_discoverPlan=null;renderSelected();refreshTestModelOptions();document.getElementById('provSaveBtn').disabled=false;if(typeof refreshProviderIdentity==='function')refreshProviderIdentity()})}
 
 // Like showAddProvForm() but keeps the editing state (original name).
 function showAddProvFormForEdit(){document.getElementById('provForm').style.display='block';document.getElementById('provKeyVal').value='';document.getElementById('testResult').style.display='none';document.getElementById('discoveryResult').style.display='none'}
 
 function saveProvider(){var name=document.getElementById('provName').value.trim().replace(/\u00a0/g,' ');if(!name){alert('Provider name is required');return}
-  var doSave=function(){var payload={api_base:document.getElementById('provUrl').value.trim(),models:_selectedModels};
+  var doSave=function(){var payload={api_base:_provIsSubscription()?'':document.getElementById('provUrl').value.trim(),models:_selectedModels};
     // Declared vendor family. An empty value clears the declaration, leaving the
     // server to infer it from the name — also the way back from a wrong type.
     var tsel=document.getElementById('provType');

@@ -1513,6 +1513,21 @@ def _build_routes() -> RouteTable:
 
 
     # ── POST: admin / UI routes ──────────────────────────────────────────
+    # Per-provider agy identity (Gemini subscriptions): each provider signs in to
+    # its own Google account, so the login flow is addressed BY PROVIDER.
+    # Declared next to the other /api/providers/* POSTs, before the {name} regexes.
+    t.get("api.providers.identity",
+          regex(r"^/api/providers/(?P<name>[^/]+)/identity$"),
+          lambda h, p: h._serve_provider_identity(h._path_part(h.path, 3)))
+    t.post("api.providers.identity.login",
+           regex(r"^/api/providers/(?P<name>[^/]+)/identity/login$"),
+           lambda h, p: h._serve_provider_identity_login_start(h._path_part(h.path, 3)))
+    t.post("api.providers.identity.code",
+           regex(r"^/api/providers/(?P<name>[^/]+)/identity/code$"),
+           lambda h, p: h._serve_provider_identity_login_code(h._path_part(h.path, 3)))
+    t.post("api.providers.identity.cancel",
+           regex(r"^/api/providers/(?P<name>[^/]+)/identity/cancel$"),
+           lambda h, p: h._serve_provider_identity_login_cancel(h._path_part(h.path, 3)))
     t.post("api.providers.test", exact("/api/providers/test"),
            lambda h, p: h._serve_provider_test())
     t.post("api.providers.probe", exact("/api/providers/probe"),

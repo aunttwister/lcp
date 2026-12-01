@@ -426,7 +426,19 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
             f"Provider {provider_name}: {exc}"
         ) from exc
 
+    # Per-provider identity: each Gemini subscription provider runs its own agy
+    # copy against its own credential HOME (agy_identity). A provider that
+    # names no identity keeps the v1 shared binary + shared sign-in.
+    provider_identity = provider_cfg.get("provider") or ""
     binary = provider_cfg.get("agy_binary") or str(agy_cli.binary_path())
+    if provider_identity and provider_cfg.get("identity_scoped", True):
+        try:
+            from .tools import agy_identity
+            _idst = agy_identity.status_for(provider_identity)
+            if _idst.get("installed"):
+                binary = _idst["path"]
+        except Exception:  # noqa: BLE001 — fall back to the shared binary
+            pass
     if not os.path.exists(binary):
         raise ProviderAuthError(
             f"Provider {provider_name}: the agy binary is not installed at "
@@ -444,7 +456,11 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
         )
 
     wire_model = body.get("model") or provider_cfg.get("model") or ""
-    env = agy_cli.child_env()
+    if provider_identity and provider_cfg.get("identity_scoped", True):
+        from .tools import agy_identity
+        env = agy_identity.child_env_for(provider_identity)
+    else:
+        env = agy_cli.child_env()
     model_param_accepted = True
     try:
         with AgyAcpClient(binary=binary, request_timeout=read_timeout,

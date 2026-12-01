@@ -51,6 +51,12 @@ class LoginState:
     detail: str = ""
     started_at: float = 0.0
     finished_at: float = 0.0
+    #: WHICH provider identity this login belongs to. Empty = the shared v1
+    #: identity. A login session is per-provider state since 75077aa's
+    #: per-provider credential work: two Gemini subscriptions sign in
+    #: independently, so "the pending login" is always "the pending login OF a
+    #: provider" and the card must never show one under the other's row.
+    provider: str = ""
     _proc: Optional[subprocess.Popen] = field(default=None, repr=False)
 
     def as_dict(self) -> dict:
@@ -60,6 +66,7 @@ class LoginState:
             "detail": self.detail,
             "started_at": self.started_at,
             "expires_at": (self.started_at + SESSION_TTL_S) if self.state == "pending" else None,
+            "provider": self.provider,
         }
 
 
@@ -70,14 +77,19 @@ def _load_login_script_path() -> list[str]:
 class LoginManager:
     """One pending ``agy acp --login`` at a time, on the shared credential HOME."""
 
-    def __init__(self, tools_module: Any = None):
+    def __init__(self, tools_module: Any = None, provider: str = ""):
         # ``tools_module`` is for tests only. Production resolves the real
         # agy_cli lazily on first use: a module-level singleton constructed at
         # import time must not capture a half-initialized dependency — the
         # first live toggle crashed with "'NoneType' object has no attribute
         # 'status'" because the singleton held _tools=None.
+        #
+        # ``provider`` scopes this manager to one credential identity. Empty =
+        # the shared v1 identity (one Google account per container), which is
+        # what every pre-isolation deployment keeps using.
         self._injected = tools_module
-        self._state = LoginState()
+        self._state = LoginState(provider=provider)
+        self.provider = provider
 
     @property
     def _tools(self):
@@ -104,6 +116,49 @@ class LoginManager:
                 out["detail"] = "the login process exited before a code was submitted"
             return out
 
+    # ── identity ────────────────────────────────────────────────────────
+    def _identity_env(self, tools: Any) -> dict:
+        """The env the login CLI runs under: THIS provider's HOME and binary dir.
+
+        The token the helper writes lands in this provider's credential HOME, so
+        a login can never bleed into another provider's identity — which is the
+        whole point of per-provider subscriptions.
+        """
+        if not self.provider:
+            return tools.child_env()
+        from .tools import agy_identity
+        return agy_identity.child_env_for(self.provider)
+
+    def _identity_signed_in(self, tools: Any, timeout_s: int = 60) -> bool:
+        """Prove THIS provider's token works — never another provider's."""
+        if not self.provider:
+            return tools.signed_in(timeout_s=timeout_s)
+        from .tools import agy_identity
+        return agy_identity.signed_in_for(self.provider, timeout_s=timeout_s)
+
+    def _identity_login_argv(self) -> list[str]:
+        """The login argv: THIS provider's binary when an identity is named.
+
+        PATH inside ``_identity_env`` already prefers the provider's binary dir,
+        but argv is pinned explicitly so the shared binary can never be run by
+        mistake against another provider's credential HOME.
+        """
+        argv = _load_login_script_path()
+        if self.provider:
+            from .tools import agy_identity
+            argv = [str(agy_identity.tools_dir_for(self.provider) / "agy")] + argv[1:]
+        return argv
+
+    def _identity_status(self, tools: Any):
+        """Install status of THIS provider's binary (never the shared one)."""
+        if not self.provider:
+            return tools.status()
+        from .tools import agy_identity
+        from .tools.agy_cli import ToolStatus
+        st = agy_identity.status_for(self.provider)
+        return ToolStatus(**{k: st.get(k) for k in
+                             ("name", "installed", "path", "version", "detail")})
+
     # ── lifecycle ───────────────────────────────────────────────────────
     def start(self, force: bool = False) -> dict:
         """Spawn the login process and return the authorize URL.
@@ -126,20 +181,20 @@ class LoginManager:
                 if not force:
                     return s.as_dict()
 
-            status = tools.status()
+            status = self._identity_status(tools)
             if not status.installed:
                 raise AgyLoginError(
-                    "agy is not installed — enable the gemini plugin first"
+                    "agy is not installed for this provider — enable the gemini plugin first"
                 )
 
             proc = subprocess.Popen(  # noqa: S603 — fixed argv from our own tools module
-                _load_login_script_path(),
+                self._identity_login_argv(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
-                env=tools.child_env(),
+                env=self._identity_env(tools),
             )
             self._state = LoginState(state="pending", started_at=time.time(), _proc=proc)
 
@@ -207,7 +262,7 @@ class LoginManager:
             raise AgyLoginError(self._state.detail)
 
         # Success is PROVEN, not assumed: the stored token has to actually work.
-        verified = tools.signed_in(timeout_s=60)
+        verified = self._identity_signed_in(tools, timeout_s=60)
         self._state.finished_at = time.time()
         if rc == 0 and verified:
             self._state.state = "done"
@@ -221,10 +276,20 @@ class LoginManager:
         return {"state": self._state.state, "detail": self._state.detail}
 
     def cancel(self, why: str = "cancelled") -> dict:
+        """Abandon the sign-in and go back to IDLE, not to a failed state.
+
+        ``failed`` renders as "still working" with the previous authorize URL on
+        screen (measured on prod: pressing Cancel left the Google link and the
+        code box visible, so the panel looked stuck mid sign-in). A cancelled
+        sign-in is not an error the operator has to act on — it is nothing.
+        """
         s = self._state
         self._kill()
-        s.state = "failed" if s.state not in ("idle", "done") else s.state
-        s.detail = why if s.state == "failed" else s.detail
+        if s.state not in ("idle", "done"):
+            s.state = "idle"
+            s.detail = why
+            s.url = ""
+            s.finished_at = time.time()
         return {"state": s.state, "detail": s.detail}
 
     def _kill(self) -> None:
@@ -245,3 +310,29 @@ class LoginManager:
 
 #: Process-wide manager. One login at a time is the contract the card uses.
 manager = LoginManager()
+
+#: Per-provider managers. The shared `manager` stays for the v1 identity and
+#: for callers that do not name a provider; a named provider always gets its
+#: own LoginManager so two subscriptions can hold independent sessions.
+_managers: dict = {}
+_MANAGERS_LOCK = threading.Lock()
+
+
+def manager_for(provider: str = "") -> "LoginManager":
+    """The login manager for ONE provider identity (empty = shared)."""
+    if not provider or provider == "shared":
+        return manager
+    with _MANAGERS_LOCK:
+        m = _managers.get(provider)
+        if m is None:
+            m = LoginManager(provider=provider)
+            _managers[provider] = m
+        return m
+
+
+def drop_manager(provider: str) -> None:
+    """Forget a provider's manager (called when its identity is removed)."""
+    with _MANAGERS_LOCK:
+        m = _managers.pop(provider, None)
+    if m is not None:
+        m.reset()
