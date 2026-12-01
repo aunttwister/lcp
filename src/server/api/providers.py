@@ -669,6 +669,37 @@ class ProviderEndpoints:
             **({"provisioned": adoption} if adoption else {}),
         })
 
+    def _serve_provider_identity_signout(self, name: str):
+        """POST /api/providers/{name}/identity/signout — sign THIS provider out.
+
+        Removes only this provider's Google token: the binary stays (so signing
+        in again is one round-trip, not a 280 MB re-provision) and no other
+        subscription's credential directory is touched.
+        """
+        from ...api.tools import agy_identity
+        _cfg, err = self._identity_of(name)
+        if err:
+            self._send_json({"error": err}, 404 if "not found" in err else 400)
+            return
+        result = agy_identity.sign_out(name)
+        try:
+            self._audit("agy.identity.signed_out", provider=name,
+                        token_removed=bool(result.get("token_removed")))
+        except Exception:  # noqa: BLE001 — audit must never fail the sign-out
+            pass
+        if not result.get("ok"):
+            self._send_json(result, 400)
+            return
+        st = agy_identity.status_for(name)
+        self._send_json({
+            "ok": True,
+            "provider": name,
+            "token_removed": result.get("token_removed"),
+            "signed_in": False,
+            "tools": st,
+            "home": str(agy_identity.home_for(name)),
+        })
+
     def _serve_provider_identity_login_start(self, name: str):
         """POST /api/providers/{name}/identity/login — provision + start sign-in.
 

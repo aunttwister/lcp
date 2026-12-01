@@ -392,13 +392,29 @@ class PluginRegistry:
     def presets(self) -> dict[str, dict]:
         """Collect quick-add presets from all plugins that define one.
 
-        Returns {provider_name: {api_base, models}}.
+        One entry per VENDOR TYPE, keyed by the type.
+
+        The registry holds an entry for every configured provider as well as for
+        each vendor (``_wire_typed_providers`` binds one instance per configured
+        provider name), and every instance of a vendor returns the same preset.
+        Returning ``{plugin_key: preset}`` therefore published the SAME preset
+        several times: with a provider named ``gemini-sub`` of type ``gemini`` the
+        quick-add list showed both ``gemini`` and ``gemini-sub``, and the operator
+        reasonably asked what the difference was. There is none — so only one
+        entry survives, and it is keyed by the vendor type rather than by whichever
+        provider row happened to be bound first.
         """
         result: dict[str, dict] = {}
-        for name, plugin in self._plugins.items():
+        for _key, plugin in self._plugins.items():
+            try:
+                vendor = plugin.provider_name
+            except Exception:  # noqa: BLE001 — a broken plugin must not empty the list
+                continue
+            if vendor in result:
+                continue
             p = plugin.preset
             if p is not None:
-                result[name] = p
+                result[vendor] = p
         return result
 
     # ── Delegation helpers ────────────────────────────────────────────────
@@ -607,6 +623,7 @@ class CostPluginsComponent(Component):
         from .commandcode import CommandCodeCostPlugin
         from .anthropic import AnthropicCostPlugin
         from .gemini_sub import GeminiSubCostPlugin
+        from .gemini_api import GeminiApiCostPlugin
 
         factories = {
             "deepseek": lambda: DeepSeekCostPlugin(),
@@ -615,6 +632,11 @@ class CostPluginsComponent(Component):
             "commandcode": lambda: CommandCodeCostPlugin(engine=engine),
             "anthropic": lambda: AnthropicCostPlugin(),
             "gemini": lambda: GeminiSubCostPlugin(),
+            # A DIFFERENT vendor surface, not a rename: the subscription signs in
+            # a Google account through the agy binary, while gemini_api is an AI
+            # Studio key over HTTP. Separate keys so a provider's type selects
+            # exactly one behaviour.
+            "gemini_api": lambda: GeminiApiCostPlugin(),
         }
         if enabled is None:
             return factories

@@ -202,6 +202,44 @@ def _has_token(home: Path) -> bool:
         return False
 
 
+def sign_out(provider: str) -> dict:
+    """Remove ONLY this provider's Google token, keeping its binary.
+
+    Distinct from :func:`remove_identity`, which deletes the whole per-provider
+    directory: signing out must leave a usable ``agy`` behind so signing in
+    again is one round-trip rather than a 280 MB re-provision. The shared v1
+    HOME is never touched, so signing out ``gemini-sub2`` cannot sign out
+    ``gemini-sub``.
+    """
+    if not provider or provider == "shared":
+        return {"ok": False, "error": "a shared identity cannot be signed out here"}
+    token = home_for(provider) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    removed = False
+    try:
+        if token.is_file():
+            token.unlink()
+            removed = True
+    except OSError as exc:
+        logger.warning("agy_sign_out_failed", provider=provider, error=str(exc))
+        return {"ok": False, "error": f"could not remove the token: {exc}"}
+    # ``signed_in_for`` below is NOT cached for a per-provider identity (it runs
+    # this provider's own ``agy models`` each time), so deleting the token is
+    # enough for the next status read to answer correctly. Only the legacy
+    # shared path in ``agy_cli.signed_in`` caches, and that path cannot be
+    # signed out here.
+    #
+    # Login state is per provider; a pending session would otherwise keep
+    # offering a URL for an account the operator just abandoned.
+    try:
+        from .. import agy_login
+        agy_login.manager_for(provider).cancel("signed out from the UI")
+    except Exception:  # noqa: BLE001 — cancellation is best-effort
+        pass
+    logger.info("agy_signed_out", provider=provider, token_removed=removed)
+    return {"ok": True, "provider": provider, "token_removed": removed,
+            "home": str(home_for(provider))}
+
+
 def remove_identity(provider: str) -> dict:
     """Delete this provider's binary AND its credential HOME.
 

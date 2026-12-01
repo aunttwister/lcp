@@ -999,8 +999,15 @@ def _select_wire_format(provider_cfg: dict, body: dict, config: Any = None) -> s
             return ANTHROPIC_WIRE
         if value in ("agy", "agy_acp", "agy-acp", "acp", "antigravity"):
             return AGY_ACP_WIRE
+        # No ``codeassist`` wire exists in this codebase: the Gemini subscription
+        # is served by the agy binary over stdio ACP (handled above), so these
+        # spellings always meant "the subscription wire". They previously returned
+        # an UNDEFINED ``CODEASSIST_WIRE`` and raised NameError on any provider
+        # that used them — proven by calling this function with wire="codeassist".
+        # ``gemini_api`` must NOT be listed here: it is an HTTP vendor and rides
+        # the OpenAI wire, selected by its own explicit "openai"/default path.
         if value in ("codeassist", "code_assist", "code-assist", "gemini", "gemini_sub"):
-            return CODEASSIST_WIRE
+            return AGY_ACP_WIRE
         if value in ("openai", "chat", "chat_completions", "openai_chat"):
             return OPENAI_WIRE
     model = ""

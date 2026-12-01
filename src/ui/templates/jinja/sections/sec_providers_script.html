@@ -42,6 +42,8 @@ function refreshProviderIdentity(){
     box.style.display='none';
     var _u=document.getElementById('provUrl');
     if(_u){_u.disabled=false;_u.placeholder='https://api.openai.com/v1'}
+    var _k=document.getElementById('provKeyVal');
+    if(_k){_k.disabled=false;_k.placeholder='sk-…'}
     return;
   }
   // The field is closed as soon as the TYPE says subscription — including on ADD,
@@ -50,6 +52,12 @@ function refreshProviderIdentity(){
   // whose leftover value sent the probe to an HTTP endpoint (found on prod).
   var _urlNew=document.getElementById('provUrl');
   if(_urlNew){_urlNew.value='';_urlNew.disabled=true;_urlNew.placeholder='not used — this provider has no HTTP endpoint'}
+  // The KEY is meaningless for a subscription too (the credential is a Google
+  // account in the provider's own HOME). Leaving it editable invited the
+  // operator to type an AI Studio key into a row that will never read it —
+  // use the gemini-api type for that.
+  var _keyNew=document.getElementById('provKeyVal');
+  if(_keyNew){_keyNew.value='';_keyNew.disabled=true;_keyNew.placeholder='not used — a subscription signs in with a Google account';}
   if(!_editingProvider||!_editingProvider.length){
     // No row yet, so there is nothing to sign in. Say so instead of a silent
     // empty panel: the sign-in lives in the provider's own directory and that
@@ -77,8 +85,18 @@ function refreshProviderIdentity(){
     var signed=!!d.signed_in, inst=d.tools&&d.tools.installed;
     st.textContent=signed?'signed in':(inst?'not signed in':'binary missing');
     st.className='sc-pill'+(signed?' on':'');
+    // A card that says "signed in" while still offering "Sign in with Google"
+    // reads as if the sign-in had not taken — the operator hit exactly that on a
+    // provider that WAS signed in. The primary action is therefore driven by the
+    // sign-in state: signed in offers Sign OUT, not sign-in again.
+    var btn=document.getElementById('provIdentityStart');
+    if(btn){btn.textContent=signed?'Sign out':'Sign in with Google';
+            btn.setAttribute('data-mode',signed?'out':'in');}
+    var cancelBtn=document.getElementById('provIdentityCancel');
+    if(cancelBtn){cancelBtn.style.display='none'}
     renderProviderLogin(d.login||{});
     var bits=[];
+    if(signed) bits.push("this provider's own Google account");
     if(d.tools) bits.push(d.tools.installed?('agy '+(d.tools.version||'installed')):'agy not installed for this provider');
     bits.push('credential dir: '+d.home);
     document.getElementById('provIdentityStatus').textContent=bits.join(' · ');
@@ -100,6 +118,22 @@ function providerIdentityStart(){
   var name=document.getElementById('provName').value.trim();
   if(!name){alert('Name the provider first (e.g. gemini-sub2)');return}
   if(!_editingProvider){alert('Save the provider once, then sign in — the sign-in is stored per provider');return}
+  var btn=document.getElementById('provIdentityStart');
+  // One button, two meanings, decided by the server's own answer: a provider
+  // that is signed in offers sign-OUT. Rendering "Sign in with Google" on a row
+  // that already holds a Google account made the operator think the sign-in had
+  // been lost.
+  if(btn && btn.getAttribute('data-mode')==='out'){
+    if(!confirm('Sign out '+name+'?\n\nOnly this provider\'s credential is removed; other subscriptions keep theirs. Requests to it fail until you sign in again.')) return;
+    var so=document.getElementById('provIdentityStatus');
+    so.textContent='signing out…';
+    api('POST','/api/providers/'+encodeURIComponent(name)+'/identity/signout',{}).then(function(d){
+      if(d.error){so.textContent=d.error;return}
+      so.textContent='signed out — sign in again to use this provider.';
+      refreshProviderIdentity();
+    });
+    return;
+  }
   var s=document.getElementById('provIdentityStatus');
   s.textContent='provisioning agy for this provider and starting sign-in…';
   api('POST','/api/providers/'+encodeURIComponent(name)+'/identity/login',{}).then(function(d){

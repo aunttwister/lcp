@@ -832,7 +832,7 @@ class TestTypedProviderWiring:
         comp, reg = _component({"commandcode": {}, "opencode": {}})
         assert comp._wire_typed_providers(reg) == []
         assert sorted(reg.providers) == ["anthropic", "commandcode", "deepseek",
-                                         "gemini", "llamacpp", "opencode"]
+                                         "gemini", "gemini_api", "llamacpp", "opencode"]
 
     def test_untyped_unknown_provider_stays_unregistered(self):
         comp, reg = _component({"mystery": {}})
@@ -890,7 +890,8 @@ class TestTypedProviderWiring:
 
         reg = rt.resolve("cost_plugins").registry
         assert sorted(reg.providers) == ["anthropic", "commandcode", "commandcode2",
-                                         "deepseek", "gemini", "llamacpp", "opencode"]
+                                         "deepseek", "gemini", "gemini_api",
+                                         "llamacpp", "opencode"]
         assert reg.for_provider("commandcode2").provider == "commandcode2"
         assert reg.types["commandcode2"] == "commandcode"
 

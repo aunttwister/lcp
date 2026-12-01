@@ -29,7 +29,8 @@ logger = logging.getLogger(__name__)
 TOGGLE_KEY = "plugins.enabled"
 
 #: Vendors the operator can turn on and off.
-OPTIONAL_PLUGINS: tuple[str, ...] = ("commandcode", "opencode", "deepseek", "gemini")
+OPTIONAL_PLUGINS: tuple[str, ...] = ("commandcode", "opencode", "deepseek",
+                                    "gemini", "gemini_api")
 
 #: Registry keys that are always registered, toggle or not.
 ALWAYS_ON: tuple[str, ...] = ("local", "llamacpp", "anthropic")
@@ -44,7 +45,11 @@ ALWAYS_ON: tuple[str, ...] = ("local", "llamacpp", "anthropic")
 #: import, while dropping a used one costs the spend record.
 DEFAULT_ENABLED: tuple[str, ...] = (
     "local", "llamacpp", "anthropic",
-    "commandcode", "opencode", "deepseek", "gemini",
+    "commandcode", "opencode", "deepseek",
+    # Two Gemini surfaces, two toggles: a subscription costs a 280 MB binary and
+    # a Google sign-in, an API key costs nothing to enable. Off by default so a
+    # deployment that uses neither never pays for the download.
+    "gemini", "gemini_api",
 )
 
 #: A plugin that needs a binary provisioned (and removed) alongside it.
@@ -56,6 +61,7 @@ DESCRIPTIONS: dict[str, str] = {
     "opencode": "OpenCode account — credit balance, spend and request rows.",
     "deepseek": "DeepSeek platform account — balance and spend.",
     "gemini": "Google Gemini subscription via the Antigravity CLI (agy).",
+    "gemini_api": "Google Gemini API — an AI Studio key over HTTP (no binary).",
 }
 
 

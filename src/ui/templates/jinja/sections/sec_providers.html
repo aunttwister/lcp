@@ -110,7 +110,8 @@
         <option value="opencode">opencode</option>
         <option value="deepseek">deepseek</option>
         <option value="local">local</option>
-        <option value="gemini">gemini (subscription)</option>
+        <option value="gemini">gemini (subscription — Google sign-in)</option>
+        <option value="gemini_api">gemini-api (API key)</option>
       </select>
     </div>
   </div>
@@ -118,7 +119,7 @@
     <div class="form-field">
       <label class="form-label" for="provUrl">API base URL</label>
       <input class="form-input" id="provUrl" placeholder="https://api.openai.com/v1" autocomplete="off">
-      <div class="form-help" id="provUrlHelp">Leave blank for a subscription provider (type <b>gemini</b>): it has no HTTP endpoint — LCP drives the <code>agy</code> binary over stdio, and the account is a Google sign-in rather than a key.</div>
+      <div class="form-help" id="provUrlHelp">Leave blank for a subscription provider (type <b>gemini</b>): it has no HTTP endpoint — LCP drives the <code>agy</code> binary over stdio, and the account is a Google sign-in rather than a key. A <b>gemini-api</b> provider is the opposite: a Google AI Studio key against <code>generativelanguage.googleapis.com</code>, so it needs this URL and a key.</div>
     </div>
     <div class="form-field">
       <label class="form-label" for="provKeyVal">API key <span style="font-weight:400;color:hsl(var(--muted-foreground))">(encrypted at rest; blank keeps the stored one)</span></label>

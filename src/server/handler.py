@@ -1525,6 +1525,9 @@ def _build_routes() -> RouteTable:
     t.post("api.providers.identity.code",
            regex(r"^/api/providers/(?P<name>[^/]+)/identity/code$"),
            lambda h, p: h._serve_provider_identity_login_code(h._path_part(h.path, 3)))
+    t.post("api.providers.identity.signout",
+           regex(r"^/api/providers/(?P<name>[^/]+)/identity/signout$"),
+           lambda h, p: h._serve_provider_identity_signout(h._path_part(h.path, 3)))
     t.post("api.providers.identity.cancel",
            regex(r"^/api/providers/(?P<name>[^/]+)/identity/cancel$"),
            lambda h, p: h._serve_provider_identity_login_cancel(h._path_part(h.path, 3)))
