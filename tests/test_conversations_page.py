@@ -147,6 +147,42 @@ class TestMessagesView:
         assert view["truncated"] is False
         assert view["total"] == len(view["messages"])
 
+    def test_after_returns_only_rows_newer_than_seq(self, store):
+        """The live tail: the panel polls ``after=<highest seq rendered>``.
+
+        Guards the whole point of the param — a poll that returned the transcript
+        again would make a 5874-message conversation refetch itself every tick.
+        """
+        conv_store.append_messages("sess-t", [
+            {"role": "user", "content": "m%d" % i} for i in range(6)
+        ], origin="capture")
+        full = conv_store.messages_view("sess-t", limit=500)["messages"]
+        cut = full[2]["seq"]
+        view = conv_store.messages_view("sess-t", after=cut)
+        assert [m["seq"] for m in view["messages"]] == [m["seq"] for m in full[3:]]
+        assert view["last_seq"] == full[-1]["seq"]
+        assert view["truncated"] is False
+
+    def test_after_at_the_tip_returns_nothing(self, store):
+        conv_store.append_messages("sess-t", [{"role": "user", "content": "one"}],
+                                   origin="capture")
+        tip = conv_store.messages_view("sess-t")["messages"][-1]["seq"]
+        view = conv_store.messages_view("sess-t", after=tip)
+        assert view["messages"] == []
+        # No new rows must echo the caller's cursor, not 0 — a reset cursor would
+        # make the next poll re-read the whole transcript.
+        assert view["last_seq"] == tip
+        assert view["total"] == 1
+
+    def test_after_reports_a_burst_as_truncated(self, store):
+        conv_store.append_messages("sess-b", [
+            {"role": "user", "content": "b%d" % i} for i in range(10)
+        ], origin="capture")
+        first = conv_store.messages_view("sess-b", limit=500)["messages"][0]["seq"]
+        view = conv_store.messages_view("sess-b", after=first, limit=4)
+        assert len(view["messages"]) == 4
+        assert view["truncated"] is True
+
 
 class TestRetiredRealm:
     def test_the_logs_tab_no_longer_offers_conversations(self):

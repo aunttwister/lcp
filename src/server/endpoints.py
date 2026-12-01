@@ -4197,13 +4197,39 @@ class DashboardEndpoints:
         self._send_json(conversations_payload(self.config, self.engine, self._qs()))
 
     def _serve_conversation_messages_json(self):
-        """``/api/conversations/messages?cid=…`` — one conversation's transcript."""
+        """``/api/conversations/messages?cid=…`` — one conversation's transcript.
+
+        ``after=<seq>&limit=<n>`` is the live tail: rows newer than ``seq``,
+        oldest first, for the panel's poll while a conversation is open. Without
+        ``after`` the call is unchanged (the newest ``limit`` of the transcript).
+        A bad number is a 400, not a silent full fetch — a poll loop falling back
+        to the whole transcript on every tick is the failure this prevents.
+        """
         from ..api import conv_store
         cid = self._qs().get("cid")
         if not cid:
             self._send_json({"error": "cid required"}, 400)
             return
-        self._send_json(conv_store.messages_view(str(cid)))
+        qs = self._qs()
+        kwargs = {}
+        for key, default in (("limit", None), ("after", None)):
+            raw = qs.get(key)
+            if raw in (None, ""):
+                continue
+            try:
+                val = int(raw)
+            except (TypeError, ValueError):
+                self._send_json({"error": f"{key} must be an integer"}, 400)
+                return
+            if val < 0:
+                self._send_json({"error": f"{key} must not be negative"}, 400)
+                return
+            if default is not None and val == 0:
+                val = default
+            kwargs[key] = val
+        if "limit" in kwargs and not kwargs["limit"]:
+            kwargs.pop("limit")
+        self._send_json(conv_store.messages_view(str(cid), **kwargs))
 
     def _serve_conversation_audit_json(self):
         """``/api/conversations/audit?cid=…`` — what was done in a conversation."""
