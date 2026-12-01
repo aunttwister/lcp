@@ -34,8 +34,18 @@ OPTIONAL_PLUGINS: tuple[str, ...] = ("commandcode", "opencode", "deepseek", "gem
 #: Registry keys that are always registered, toggle or not.
 ALWAYS_ON: tuple[str, ...] = ("local", "llamacpp", "anthropic")
 
-#: What a fresh install runs with.
-DEFAULT_ENABLED: tuple[str, ...] = ("local", "llamacpp", "anthropic")
+#: What a store with NO recorded decision runs with.
+#:
+#: Everything, deliberately. "Never decided" is not "off": a deployment whose DB
+#: predates this setting (or whose row was lost) would otherwise have its
+#: account vendors unwired — deepseek/opencode/commandcode keep serving traffic
+#: while their cost rows silently stop. Turning a vendor OFF is an explicit act
+#: that persists a list; a fresh install importing an unused plugin costs an
+#: import, while dropping a used one costs the spend record.
+DEFAULT_ENABLED: tuple[str, ...] = (
+    "local", "llamacpp", "anthropic",
+    "commandcode", "opencode", "deepseek", "gemini",
+)
 
 #: A plugin that needs a binary provisioned (and removed) alongside it.
 TOOL_FOR_PLUGIN: dict[str, str] = {"gemini": "agy"}
@@ -93,14 +103,24 @@ def enabled_plugins(settings: Any = None) -> set[str]:
     caller compares against the factory table, so a stale name is inert.
     """
     store = _settings(settings)
+    if store is None:
+        # No settings store published yet (boot order, or a unit test without
+        # one). Fail OPEN: "off" must be an explicit operator decision, never the
+        # absence of a store. Failing closed here unwires every account vendor —
+        # deepseek/opencode/commandcode lose their cost rows with no error while
+        # the providers keep serving traffic.
+        logger.warning("plugin_toggles_no_settings_store_failing_open")
+        return set(ALWAYS_ON) | set(OPTIONAL_PLUGINS)
     raw = None
-    if store is not None:
-        try:
-            raw = store.get(TOGGLE_KEY, None)
-        except Exception:  # noqa: BLE001 — a stub without .get() must not break boot
-            raw = None
+    try:
+        raw = store.get(TOGGLE_KEY, None)
+    except Exception:  # noqa: BLE001 — a stub without .get() must not break boot
+        raw = None
     parsed = _parse(raw)
-    chosen = set(DEFAULT_ENABLED) if parsed is None else set(parsed)
+    if parsed is None:
+        logger.info("plugin_toggles_no_row_using_default_set")
+        parsed = DEFAULT_ENABLED
+    chosen = set(parsed)
     chosen.update(ALWAYS_ON)
     return chosen
 

@@ -43,10 +43,23 @@ class FakeRuntime:
 
 # ── toggle storage ──────────────────────────────────────────────────────────
 
-def test_default_is_local_wrapper_only():
+def test_a_store_with_no_decision_wires_everything():
+    """Absence of the row is not a decision to switch vendors off.
+
+    Failing closed here unwires deepseek/opencode/commandcode on a DB that
+    predates the setting: the providers keep serving while their cost rows
+    silently stop. Only an explicit list gates a vendor.
+    """
     settings = FakeSettings()
     enabled = plugin_toggles.enabled_plugins(settings)
     assert enabled == set(plugin_toggles.DEFAULT_ENABLED)
+    for vendor in plugin_toggles.OPTIONAL_PLUGINS:
+        assert vendor in enabled
+
+
+def test_an_explicit_list_is_what_turns_a_vendor_off():
+    settings = FakeSettings({plugin_toggles.TOGGLE_KEY: json.dumps(["local", "llamacpp", "anthropic"])})
+    enabled = plugin_toggles.enabled_plugins(settings)
     for vendor in plugin_toggles.OPTIONAL_PLUGINS:
         assert vendor not in enabled
 
@@ -81,7 +94,8 @@ def test_hand_written_comma_list_is_accepted():
 
 
 def test_describe_reports_the_binary_a_plugin_needs():
-    rows = {r["name"]: r for r in plugin_toggles.describe(FakeSettings())}
+    settings = FakeSettings({plugin_toggles.TOGGLE_KEY: json.dumps(["local", "llamacpp", "anthropic"])})
+    rows = {r["name"]: r for r in plugin_toggles.describe(settings)}
     assert rows["gemini"]["tool"] == "agy"
     assert rows["deepseek"]["tool"] is None
     assert rows["gemini"]["enabled"] is False
@@ -125,7 +139,7 @@ def test_setup_reads_the_store_behind_the_published_component():
 
 
 def test_only_enabled_vendors_are_registered():
-    settings = FakeSettings()
+    settings = FakeSettings({plugin_toggles.TOGGLE_KEY: json.dumps(["local", "llamacpp", "anthropic"])})
     comp = _component(settings)
     names = set(comp.registry.types.values())
     assert "local" in names or "llamacpp" in names
@@ -134,7 +148,7 @@ def test_only_enabled_vendors_are_registered():
 
 
 def test_enabling_a_vendor_registers_it_without_restart():
-    settings = FakeSettings()
+    settings = FakeSettings({plugin_toggles.TOGGLE_KEY: json.dumps(["local", "llamacpp", "anthropic"])})
     comp = _component(settings)
     plugin_toggles.set_enabled("deepseek", True, settings)
     result = comp.refresh_toggles()
@@ -153,7 +167,7 @@ def test_disabling_a_vendor_unloads_it():
 
 
 def test_disabled_vendor_cannot_be_wired_on_demand():
-    settings = FakeSettings()
+    settings = FakeSettings({plugin_toggles.TOGGLE_KEY: json.dumps(["local", "llamacpp", "anthropic"])})
     config = SimpleNamespace(providers={"deepseek": {"type": "deepseek"}})
     comp = CostPluginsComponent()
     comp.setup(FakeRuntime(settings=settings, config=config))

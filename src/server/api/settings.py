@@ -565,3 +565,89 @@ class SettingsEndpoints:
         self._audit("routing.rules_update", profile=profile, rule_count=len(rules))
         from ...api.router import routing_status
         self._send_json(routing_status(self.config))
+
+
+    # ── Optional vendor plugins (CUR-368) ──────────────────────────────────
+    # The Gemini subscription provider needs a 280 MB binary that a deployment
+    # not using it should never pay for, so the vendor is switched on here.
+
+    def _serve_plugin_toggles_api(self):
+        """GET /api/settings/plugins — which optional vendors are loaded.
+
+        ``tool`` names the external binary a plugin needs; its status is read
+        live so the page can show "installed, v1.5.20" rather than guess.
+        """
+        from ...api import plugin_toggles
+        from ...api.tools import agy_cli
+        from ...api.cost_cache import get_settings
+        settings = resolve_service("settings", fallback=get_settings)
+        self._send_json({
+            "plugins": plugin_toggles.describe(settings),
+            "tools": {"agy": agy_cli.status().as_dict()},
+            "optional": list(plugin_toggles.OPTIONAL_PLUGINS),
+            "default_enabled": list(plugin_toggles.DEFAULT_ENABLED),
+        })
+
+    def _serve_plugin_toggle_update_api(self):
+        """POST /api/settings/plugins — flip one vendor on or off.
+
+        Body ``{name: "gemini", enabled: true}``. Enabling a plugin that needs a
+        binary provisions it; disabling removes the binary and its credential
+        state. A failed provision rolls the toggle back: reporting "gemini on"
+        while ``agy`` is missing would leave a provider that answers nothing.
+        """
+        from ...api import plugin_toggles
+        from ...api.cost_cache import get_settings
+        try:
+            body = self._read_body()
+        except Exception:
+            self._send_json({"error": "invalid JSON body"}, 400)
+            return
+        name = (body.get("name") or "").strip().lower()
+        enabled = body.get("enabled")
+        if not name or not isinstance(enabled, bool):
+            self._send_json({"error": "expected {name: str, enabled: bool}"}, 400)
+            return
+
+        settings = resolve_service("settings", fallback=get_settings)
+        tool_report = None
+
+        if name in plugin_toggles.TOOL_FOR_PLUGIN and enabled:
+            from ...api.tools import agy_cli
+            try:
+                tool_report = agy_cli.install().as_dict()
+            except agy_cli.AgyToolError as exc:
+                self._send_json({"error": str(exc), "name": name, "enabled": False}, 502)
+                return
+
+        try:
+            plugin_toggles.set_enabled(name, enabled, settings)
+        except plugin_toggles.ToggleError as exc:
+            self._send_json({"error": str(exc)}, 400)
+            return
+
+        if name in plugin_toggles.TOOL_FOR_PLUGIN and not enabled:
+            from ...api.tools import agy_cli
+            tool_report = {"uninstalled": agy_cli.uninstall()}
+
+        # Reconcile whichever registry this process serves requests from: the
+        # runtime's when bound, the module singleton otherwise.
+        from ...api.cost_plugins.base import apply_toggles, get_registry
+        from ...api.plugin_toggles import enabled_plugins
+        registry = resolve_service("pricing", fallback=get_registry)
+        reconciled = apply_toggles(
+            registry, getattr(self, "config", None), None,
+            enabled_plugins(settings),
+        ) if registry is not None else {}
+        try:
+            self._audit("plugin.toggle", plugin=name, enabled=enabled)
+        except Exception:  # noqa: BLE001 — audit must never fail the toggle
+            pass
+        self._send_json({
+            "ok": True,
+            "name": name,
+            "enabled": enabled,
+            "registry": reconciled,
+            "tool": tool_report,
+            "plugins": plugin_toggles.describe(settings),
+        })
