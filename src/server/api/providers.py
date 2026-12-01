@@ -140,6 +140,16 @@ class ProviderEndpoints:
             "api_base": body.get("api_base", ""),
             "models": body.get("models", []),
         }
+        # Wire + interactive gate are per-provider facts the UI preset supplies
+        # (cost_plugins/gemini_sub.py). Without persisting them the preset's
+        # "wire": "agy_acp" was decoration: _select_wire_format then fell back to
+        # the OpenAI wire and POSTed to the provider's deliberately-empty
+        # api_base, so a Gemini provider could never answer a turn.
+        if isinstance(body.get("wire"), str) and body["wire"].strip():
+            provider_data["wire"] = body["wire"].strip().lower()
+        if isinstance(body.get("interactive_only"), bool):
+            provider_data["interactive_only"] = body["interactive_only"]
+
         if body.get("max_streams"):
             try:
                 _ms = int(body["max_streams"])
@@ -236,6 +246,10 @@ class ProviderEndpoints:
             pdata["api_base"] = body["api_base"]
         if "models" in body:
             pdata["models"] = body["models"]
+        if isinstance(body.get("wire"), str) and body["wire"].strip():
+            pdata["wire"] = body["wire"].strip().lower()
+        if isinstance(body.get("interactive_only"), bool):
+            pdata["interactive_only"] = body["interactive_only"]
         if "max_streams" in body:
             # Declared concurrency ceiling for this provider, shared by every profile
             # routed to it. Absent/null/0/negative CLEARS the ceiling (unlimited) —
