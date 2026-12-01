@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Optional, Any
+from typing import TYPE_CHECKING, Optional, Any, Callable
 
 from ..provider_type import type_of
 
@@ -505,6 +505,55 @@ def bind_runtime(rt: "Runtime") -> None:
     bind_active_runtime(rt)
 
 
+def apply_toggles(registry: PluginRegistry, config: Any, engine: Any,
+                  enabled: set, build: Optional[Callable[..., dict]] = None) -> dict:
+    """Load/unload optional vendors on a LIVE registry.
+
+    Standalone so it works on whichever registry the process actually serves
+    from — the runtime's when one is bound, the module singleton otherwise —
+    instead of assuming a component instance can be resolved from the request
+    path.
+
+    *enabled* holds the vendor keys that should exist (``local``/``llamacpp``/
+    ``anthropic`` always do). Anything else registered is dropped together with
+    its bound per-provider instances; anything enabled but absent is built.
+    """
+    if build is None:
+        component = CostPluginsComponent()
+        build = component._build_factories  # noqa: SLF001 — factory table is the seam
+
+    wanted = build(engine, enabled)
+    added: list[str] = []
+    removed: list[str] = []
+
+    for name in list(registry.providers):
+        vendor = registry.types.get(name, name)
+        key = "llamacpp" if vendor == "local" else vendor
+        if key not in wanted and registry.forget(name):
+            removed.append(name)
+
+    for key, builder in wanted.items():
+        if key in registry.providers:
+            continue
+        if registry.add_bound(key, builder()):
+            added.append(key)
+
+    # Providers configured for a vendor that was just switched on get their own
+    # bound instance (own credential slot, own request rows).
+    providers = getattr(config, "providers", None) or {}
+    if isinstance(providers, dict):
+        for pname in sorted(providers):
+            ptype = type_of(config, pname)
+            key = "llamacpp" if ptype == "local" else ptype
+            builder = wanted.get(key)
+            if builder is None or pname in registry.providers:
+                continue
+            if registry.add_bound(pname, builder()):
+                added.append(pname)
+
+    return {"added": sorted(set(added)), "removed": sorted(set(removed))}
+
+
 class CostPluginsComponent(Component):
     """The cost-plugin registry as a runtime component.
 
@@ -524,6 +573,9 @@ class CostPluginsComponent(Component):
         self._registry: Optional[PluginRegistry] = None
         self._config: Any = None
         self._factories: dict = {}
+        self._engine: Any = None
+        self._settings: Any = None
+        self._enabled: set = set()
 
     @property
     def registry(self) -> PluginRegistry:
@@ -535,13 +587,18 @@ class CostPluginsComponent(Component):
     def service(self) -> PluginRegistry:
         return self.registry
 
-    def _build_factories(self, engine: Any) -> dict:
+    def _build_factories(self, engine: Any, enabled: Optional[set] = None) -> dict:
         """One builder per vendor, for the plugins whose data source is an account.
 
         A provider entry's ``type`` selects one of these by name, which is what lets a
         second account of the same vendor ('commandcode2', type 'commandcode') get its
         own bound instance — its own credential slot, its own rows — instead of being
         treated as a vendor the cost layer has never heard of.
+
+        *enabled* is the set of vendor keys the operator has switched on; None means
+        every vendor (used by callers that just want the catalogue). A vendor that is
+        off is never instantiated, so its module's side effects — and, for Gemini, the
+        280 MB ``agy`` binary — are not paid for by a deployment that does not use it.
         """
         # Imported here, not at module level: every one of these imports ``.base``.
         from .deepseek import DeepSeekCostPlugin
@@ -549,14 +606,20 @@ class CostPluginsComponent(Component):
         from .llamacpp import LlamaCppCostPlugin
         from .commandcode import CommandCodeCostPlugin
         from .anthropic import AnthropicCostPlugin
+        from .gemini_sub import GeminiSubCostPlugin
 
-        return {
+        factories = {
             "deepseek": lambda: DeepSeekCostPlugin(),
             "opencode": lambda: OpenCodeCostPlugin(engine=engine),
             "llamacpp": lambda: LlamaCppCostPlugin(),
             "commandcode": lambda: CommandCodeCostPlugin(engine=engine),
             "anthropic": lambda: AnthropicCostPlugin(),
+            "gemini": lambda: GeminiSubCostPlugin(),
         }
+        if enabled is None:
+            return factories
+        return {key: build for key, build in factories.items() if key in enabled}
+
 
     def _wire_typed_providers(self, registry: PluginRegistry) -> list[str]:
         """Bind an instance for every configured provider of a known vendor type.
@@ -583,13 +646,16 @@ class CostPluginsComponent(Component):
         The registry is built once at boot, so without this a provider added later —
         or one whose ``type`` was just set — has no plugin at all: it reads no
         credits and "Refresh now" for it does nothing until the process restarts.
+        A vendor whose plugin is switched off stays unwired.
         Returns True when an instance was registered.
         """
         if self._registry is None:
             return False
-        builder = self._factories.get(type_of(self._config, provider))
+        from ..plugin_toggles import is_enabled
         _t = type_of(self._config, provider)
         key = "llamacpp" if _t == "local" else _t
+        if not is_enabled(key, self._settings):
+            return False
         builder = self._factories.get(key)
         if builder is None:
             return False
@@ -601,6 +667,27 @@ class CostPluginsComponent(Component):
             return False
         return self._registry.forget(provider)
 
+    def refresh_toggles(self) -> dict:
+        """Reconcile the live registry with ``plugins.enabled`` after a toggle.
+
+        Turning a vendor off must actually unload it — its module, its credit
+        reads and its request rows — not merely grey out a button, so the
+        registry drops the vendor entry together with every bound instance of
+        that vendor. Turning one on registers it without a process restart.
+
+        Returns the provider names added and removed, so the caller can report
+        what happened instead of assuming it.
+        """
+        from ..plugin_toggles import enabled_plugins
+
+        if self._registry is None or self._engine is None:
+            return {"added": [], "removed": []}
+
+        self._enabled = enabled_plugins(self._settings)
+        result = apply_toggles(self._registry, self._config, self._engine, self._enabled)
+        self._factories = self._build_factories(self._engine, self._enabled)
+        return result
+
     def setup(self, rt: "Runtime") -> Optional[Any]:
         # NOTE: this list — not the plugins' own module-level
         # `get_registry().register(...)` calls — is what the running server
@@ -610,7 +697,26 @@ class CostPluginsComponent(Component):
         # works in ad-hoc scripts and is invisible in the UI. Keep both in sync.
 
         engine = rt.resolve("engine")
-        self._factories = self._build_factories(engine)
+        self._engine = engine
+        # Which vendors are switched on lives in settings, so a deployment that
+        # does not use DeepSeek/OpenCode/CommandCode/Gemini never imports them.
+        try:
+            resolved_settings = rt.resolve("settings")
+        except Exception:  # noqa: BLE001 — no store published → default set
+            resolved_settings = None
+        if resolved_settings is not None:
+            # The runtime publishes the COMPONENT, not the store: ``resolve()``
+            # returns the component instance whose ``.service`` is the store.
+            # Reading ``plugins.enabled`` off the component raised
+            # AttributeError, ``enabled_plugins`` swallowed it and fell back to
+            # DEFAULT_ENABLED — so every optional vendor was never registered
+            # and the Spend page showed no DeepSeek/CommandCode/OpenCode data
+            # while ``/api/settings/plugins`` still reported them enabled.
+            # Verified against the deployed image 2026-12-01.
+            self._settings = getattr(resolved_settings, "service", resolved_settings)
+        from ..plugin_toggles import enabled_plugins  # local import: cycle
+        self._enabled = enabled_plugins(self._settings)
+        self._factories = self._build_factories(engine, self._enabled)
         registry = PluginRegistry()
         for builder in self._factories.values():
             registry.register(builder())

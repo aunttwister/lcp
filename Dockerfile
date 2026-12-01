@@ -3,8 +3,11 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
+# ── curl — required by Google's Antigravity CLI installer, which only runs
+# when the operator switches the Gemini plugin on (src/api/tools/agy_cli.py).
+# The binary itself is NOT baked in: it lands under /app/data/tools/bin.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Dependencies (layer-cached: only reinstalls when pyproject.toml changes) ──

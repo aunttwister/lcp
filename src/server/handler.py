@@ -790,6 +790,9 @@ class LCPHandler(
                 # so a client that gives up during a silent prefill frees the slot
                 # in milliseconds instead of after the read timeout.
                 client_socket=getattr(self, "connection", None),
+                # The caller's headers: the ACP wire's interactive gate reads
+                # X-LCP-Interactive from them. No other wire consumes them.
+                headers=self.headers,
             )
             if _warning_sink:
                 self._pending_headers["X-LCP-Context-Warning"] = " | ".join(_warning_sink)
@@ -1378,6 +1381,12 @@ def _build_routes() -> RouteTable:
           lambda h, p: h._serve_status_bar())
     t.get("api.settings", exact("/api/settings"),
           lambda h, p: h._serve_settings_api())
+    # Optional vendor plugins: which ones load, and the agy binary lifecycle
+    # that the Gemini one needs. Off means unloaded, not greyed out.
+    t.get("api.settings.plugins", exact("/api/settings/plugins"),
+          lambda h, p: h._serve_plugin_toggles_api())
+    t.post("api.settings.plugins.update", exact("/api/settings/plugins"),
+           lambda h, p: h._serve_plugin_toggle_update_api())
     t.get("api.settings.relay", exact("/api/settings/relay"),
           lambda h, p: h._serve_relay_settings_api())
     t.get("api.routing.status", exact("/api/routing/status"),

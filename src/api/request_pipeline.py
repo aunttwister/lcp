@@ -953,6 +953,8 @@ def calculate_cost(provider: str, model: str, body: dict, response_body: dict | 
 #: commandcode (which answers 403 on /chat/completions for those models).
 OPENAI_WIRE = "openai"
 ANTHROPIC_WIRE = "anthropic"
+#: LCP speaks ACP to Google's own `agy` binary over stdio; no HTTP hop exists.
+AGY_ACP_WIRE = "agy_acp"
 
 
 def _select_wire_format(provider_cfg: dict, body: dict) -> str:
@@ -971,6 +973,10 @@ def _select_wire_format(provider_cfg: dict, body: dict) -> str:
         value = override.strip().lower()
         if value in ("anthropic", "messages", "anthropic_messages", "anthropic_messages_api"):
             return ANTHROPIC_WIRE
+        if value in ("agy", "agy_acp", "agy-acp", "acp", "antigravity"):
+            return AGY_ACP_WIRE
+        if value in ("codeassist", "code_assist", "code-assist", "gemini", "gemini_sub"):
+            return CODEASSIST_WIRE
         if value in ("openai", "chat", "chat_completions", "openai_chat"):
             return OPENAI_WIRE
     model = ""
@@ -1037,7 +1043,7 @@ def close_upstream_stream(reader: Any) -> None:
 
 
 def forward_request(provider_cfg: dict, body: dict, config, session_id: str | None = None,
-                    client_socket: Any = None):
+                    client_socket: Any = None, headers: Any = None):
     """Forward a request to a provider.
 
     If body['stream'] is True, returns (chunk_iterable, status_code) where
@@ -1096,6 +1102,15 @@ def forward_request(provider_cfg: dict, body: dict, config, session_id: str | No
     wire = _select_wire_format(provider_cfg, body)
     anthropic_wire = wire == ANTHROPIC_WIRE
     wire_model = body.get("model") or provider_cfg.get("model") or ""
+
+    if wire == AGY_ACP_WIRE:
+        # ACP: no HTTP hop exists. Spawn the official agy binary, speak JSON-RPC
+        # over stdio, and synthesise the OpenAI shape around its turn. The
+        # caller's headers ride along because the interactive gate reads them
+        # (X-LCP-Interactive); nothing else about them reaches agy.
+        from .wire_agy_acp import forward_agy_acp
+        return forward_agy_acp(provider_cfg, body, headers=headers,
+                               read_timeout=_upstream_read_timeout(provider_cfg, config))
 
     if anthropic_wire:
         # Anthropic Messages API: POST {base}/messages with x-api-key +
@@ -1397,7 +1412,8 @@ def try_chain(profile_name: str, profile_cfg: dict, body: dict, config,
               session_id: str | None = None,
               on_step=None,
               self_token: str | None = None,
-              client_socket: Any = None) -> tuple[dict | Any, int, str, str]:
+              client_socket: Any = None,
+              headers: Any = None) -> tuple[dict | Any, int, str, str]:
     """Try each provider in the chain. Returns (response, status, provider, model).
 
     ``warning_sink`` (optional): a list that receives human-readable warnings
@@ -1429,6 +1445,8 @@ def try_chain(profile_name: str, profile_cfg: dict, body: dict, config,
     _forward_kwargs: dict = {"session_id": session_id}
     if client_socket is not None:
         _forward_kwargs["client_socket"] = client_socket
+    if headers is not None:
+        _forward_kwargs["headers"] = headers
 
     cb = resolve_service("circuit_breaker", fallback=get_circuit_breaker)
     # Work on a COPY of the chain — a dynamic-router override must never mutate
