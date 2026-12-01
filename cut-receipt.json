@@ -1,0 +1,85 @@
+{
+  "status": "pass",
+  "rollback_tag": "lcp-lcp:rollback-20261201-pre-agy",
+  "log": [
+    {
+      "t": "2026-12-01T07:26:23+00:00",
+      "step": "preflight"
+    },
+    {
+      "t": "2026-12-01T07:26:23+00:00",
+      "step": "tagged_rollback",
+      "image": "sha256:666e222dfaa3750e19670803021290d85aecf421a6fbe9649089bc0d0b3704e8",
+      "tag": "lcp-lcp:rollback-20261201-pre-agy",
+      "rc": 0
+    },
+    {
+      "t": "2026-12-01T07:26:24+00:00",
+      "step": "pre_state",
+      "health": "200",
+      "requests": "178849",
+      "alembic": "042",
+      "image": "sha256:666e222dfaa3750e19670803021290d85aecf421a6fbe9649089bc0d0b3704e8"
+    },
+    {
+      "t": "2026-12-01T07:26:24+00:00",
+      "step": "build"
+    },
+    {
+      "t": "2026-12-01T07:26:24+00:00",
+      "step": "built",
+      "image": "sha256:c8d9998d2ee6"
+    },
+    {
+      "t": "2026-12-01T07:26:24+00:00",
+      "step": "recreate"
+    },
+    {
+      "t": "2026-12-01T07:26:35+00:00",
+      "step": "recreate_rc",
+      "rc": 0,
+      "tail": [
+        " Image lcp-lcp Building ",
+        " Image lcp-lcp Built ",
+        " Container lcp Recreate ",
+        " Container lcp Recreated ",
+        " Container lcp Starting ",
+        " Container lcp Started"
+      ]
+    },
+    {
+      "t": "2026-12-01T07:26:37+00:00",
+      "step": "health",
+      "code": "200"
+    },
+    {
+      "t": "2026-12-01T07:26:37+00:00",
+      "step": "post_state",
+      "image": "sha256:c8d9998d2ee6317039f76935d9cd3c94abba0c797026f22cad6af8165168061f",
+      "mounts_ok": true,
+      "alembic": "042",
+      "requests": "178850",
+      "pre_requests": "178849"
+    },
+    {
+      "t": "2026-12-01T07:26:37+00:00",
+      "step": "surface",
+      "out": "executor True | gate True"
+    },
+    {
+      "t": "2026-12-01T07:26:37+00:00",
+      "step": "curl_present",
+      "out": "/usr/bin/curl"
+    },
+    {
+      "t": "2026-12-01T07:26:38+00:00",
+      "step": "completion",
+      "out": "status 200 usage True provider None"
+    }
+  ],
+  "image": "sha256:c8d9998d2ee6",
+  "rollback_image": "sha256:666e222dfaa3750e19670803021290d85aecf421a6fbe9649089bc0d0b3704e8",
+  "requests": "178850",
+  "alembic": "042",
+  "health": "200"
+}

@@ -580,7 +580,7 @@ class SettingsEndpoints:
         from ...api import plugin_toggles
         from ...api.tools import agy_cli
         from ...api.cost_cache import get_settings
-        settings = resolve_service("settings", fallback=get_settings)
+        settings = _ep.resolve_service("settings", fallback=get_settings)
         self._send_json({
             "plugins": plugin_toggles.describe(settings),
             "tools": {"agy": agy_cli.status().as_dict()},
@@ -609,7 +609,7 @@ class SettingsEndpoints:
             self._send_json({"error": "expected {name: str, enabled: bool}"}, 400)
             return
 
-        settings = resolve_service("settings", fallback=get_settings)
+        settings = _ep.resolve_service("settings", fallback=get_settings)
         tool_report = None
 
         if name in plugin_toggles.TOOL_FOR_PLUGIN and enabled:
@@ -634,7 +634,7 @@ class SettingsEndpoints:
         # runtime's when bound, the module singleton otherwise.
         from ...api.cost_plugins.base import apply_toggles, get_registry
         from ...api.plugin_toggles import enabled_plugins
-        registry = resolve_service("pricing", fallback=get_registry)
+        registry = _ep.resolve_service("pricing", fallback=get_registry)
         reconciled = apply_toggles(
             registry, getattr(self, "config", None), None,
             enabled_plugins(settings),

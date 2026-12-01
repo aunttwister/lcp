@@ -10,6 +10,7 @@ import pytest
 
 from src.api import plugin_toggles
 from src.api.cost_plugins.base import CostPluginsComponent
+from src.server.api.settings import SettingsEndpoints
 from src.api.tools import agy_cli
 
 
@@ -251,3 +252,63 @@ def test_uninstall_removes_binary_and_credentials(tmp_path, monkeypatch):
     assert not creds.exists()
     assert any("agy" in p for p in report["removed"])
     assert agy_cli.status(tools).installed is False
+
+
+# ── route-level: the handlers themselves ────────────────────────────────────
+#
+# The port first shipped `_serve_plugin_toggles_api` calling a bare
+# `resolve_service(...)` that this line does not put in scope. The unit tests
+# above all passed, the suite was green, and the live route answered an EMPTY
+# REPLY (HTTP 000, NameError in the server log) the moment auth succeeded. Any
+# handler change needs a test that invokes the handler.
+
+class _HandlerStub(SettingsEndpoints):
+    """Just enough LCPHandler for the two plugin routes."""
+
+    def __init__(self, settings=None):
+        self.config = SimpleNamespace(providers={})
+        self.sent = None
+        self.status = None
+        self._settings = settings or FakeSettings()
+        self._body = {}
+
+    def _send_json(self, payload, status=200):
+        self.sent, self.status = payload, status
+
+    def _read_body(self):
+        return self._body
+
+    def _audit(self, *a, **kw):
+        return None
+
+
+def test_plugin_toggles_route_answers_without_a_runtime(monkeypatch):
+    import src.api.runtime as runtime_mod
+    import src.api.cost_cache as cache_mod
+    store = FakeSettings({plugin_toggles.TOGGLE_KEY: json.dumps(["local", "llamacpp"])})
+    monkeypatch.setattr(cache_mod, "get_settings", lambda: store)
+    monkeypatch.setattr(runtime_mod, "_active_runtime", None, raising=False)
+
+    h = _HandlerStub(store)
+    h._serve_plugin_toggles_api()
+    assert h.status == 200, h.sent
+    assert "plugins" in h.sent and "tools" in h.sent
+    assert any(r["name"] == "gemini" for r in h.sent["plugins"])
+
+
+def test_plugin_toggle_update_route_flips_a_vendor(monkeypatch):
+    import src.api.runtime as runtime_mod
+    import src.api.cost_cache as cache_mod
+    store = FakeSettings({plugin_toggles.TOGGLE_KEY: json.dumps(["local", "llamacpp"])})
+    monkeypatch.setattr(cache_mod, "get_settings", lambda: store)
+    monkeypatch.setattr(runtime_mod, "_active_runtime", None, raising=False)
+
+    h = _HandlerStub(store)
+    h._body = {"name": "gemini", "enabled": True}
+    # agy provisioning shells out to Google's installer — stub it out.
+    monkeypatch.setattr(agy_cli, "install",
+                        lambda *a, **kw: SimpleNamespace(as_dict=lambda: {"ok": True}))
+    h._serve_plugin_toggle_update_api()
+    assert h.status == 200, h.sent
+    assert h.sent["ok"] is True and h.sent["enabled"] is True
+    assert plugin_toggles.is_enabled("gemini", store)

@@ -43,6 +43,16 @@ def sh(cmd, timeout=1800):
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
 
+def _norm(image: str) -> str:
+    """Reduce an image reference to bare 12-char hex.
+
+    `docker inspect` answers `sha256:<64 hex>` while `docker images --format {{.ID}}`
+    answers `<12 hex>` — comparing the two raw strings is always unequal, which is
+    how the first attempt at this cut rolled itself back on a HEALTHY deploy.
+    """
+    return (image or "").strip().split(":", 1)[-1][:12]
+
+
 def image_id(ref=CTR):
     rc, out = sh(["docker", "inspect", CTR if ref == CTR else ref,
                   "--format", "{{.Image}}"])
@@ -86,8 +96,9 @@ def rollback(reason):
     log("up_no_build", rc=rc, out=out.strip().splitlines()[-3:])
     code = health()
     back = image_id()
-    ok = bool(back) and back == ROLLBACK_IMAGE and code == "200"
-    log("rollback_verified", health=code, image=back, matches_rollback_image=back == ROLLBACK_IMAGE)
+    ok = bool(back) and _norm(back) == _norm(ROLLBACK_IMAGE) and code == "200"
+    log("rollback_verified", health=code, image=back,
+        matches_rollback_image=_norm(back) == _norm(ROLLBACK_IMAGE))
     write_receipt("rolled-back" if ok else "ROLLBACK-FAILED",
                   reason=reason, health=code, image=back,
                   rollback_image=ROLLBACK_IMAGE)
@@ -125,8 +136,9 @@ def main():
         return 2
     rc, out = sh(["docker", "images", "--format", "{{.ID}}", "lcp-lcp:latest"])
     new_image = out.strip().splitlines()[0] if out.strip() else ""
+    new_image = "sha256:" + new_image if new_image and ":" not in new_image else new_image
     log("built", image=new_image)
-    if not new_image or new_image == ROLLBACK_IMAGE:
+    if not new_image or _norm(new_image) == _norm(ROLLBACK_IMAGE):
         log("abort", why="build did not produce a new image id")
         write_receipt("aborted", why="no new image")
         return 2
@@ -143,7 +155,7 @@ def main():
 
     # --- post-conditions on the RUNNING container ---
     post_image = image_id()
-    if post_image != new_image:
+    if _norm(post_image) != _norm(new_image):
         return rollback(f"running image {post_image} is not the built image {new_image}")
 
     rc, mounts = sh(["docker", "inspect", CTR, "--format",
