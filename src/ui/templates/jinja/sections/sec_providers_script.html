@@ -34,10 +34,29 @@ function _provIsSubscription(){
   var t=document.getElementById('provType');
   return !!(t && (t.value||'').toLowerCase()==='gemini');
 }
+function _provTypeSummary(){
+  // Say which credential model the selected Type uses, in one sentence, at the
+  // top of the form. Without it a subscription looks like a broken HTTP provider
+  // (two fields greyed, no URL) and an API-key Gemini looks identical to it.
+  var el=document.getElementById('provTypeSummary');
+  if(!el) return;
+  var t=(document.getElementById('provType')||{}).value||'';
+  var txt={
+    gemini:'Subscription — signs in a Google account through the <code>agy</code> binary over stdio. No URL, no key; each provider holds its own account.',
+    gemini_api:'API key — Google AI Studio key over HTTP at <code>generativelanguage.googleapis.com</code>. Needs a key and a base URL; no Google sign-in.',
+    anthropic:'API key — Anthropic Messages API. Needs a key and a base URL.',
+    commandcode:'API key — CommandCode account. Needs a key; the base URL is preset.',
+    opencode:'API key — OpenCode account. Needs a key; the base URL is preset.',
+    deepseek:'API key — DeepSeek platform account. Needs a key and a base URL.',
+    local:'Self-hosted — a llama.cpp/OpenAI-compatible server on your network. Needs a base URL; the key is usually blank.'
+  }[t];
+  el.innerHTML=txt||'Pick a Type: it decides the credential model (sign-in vs API key), the wire, and which Usage panel serves this provider.';
+}
 function refreshProviderIdentity(){
   var box=document.getElementById('provIdentity');
   if(!box) return;
   var name=document.getElementById('provName').value.trim();
+  _provTypeSummary();
   if(!_provIsSubscription()){
     box.style.display='none';
     var _u=document.getElementById('provUrl');
@@ -197,7 +216,7 @@ function loadPreset(){var k=document.getElementById('provPreset').value;if(!k)re
     if(_ts){_ts.value=(p.type||((typeof providerTypeOf==='function')?providerTypeOf(k):'')||k);}
     if(typeof refreshProviderIdentity==='function')refreshProviderIdentity();_selectedModels=[];renderSelected();refreshTestModelOptions();document.getElementById('provSaveBtn').disabled=false})})}
 
-function showAddProvForm(){document.getElementById('provForm').style.display='block';document.getElementById('provName').value='';document.getElementById('provUrl').value='';document.getElementById('provKeyVal').value='';var _msC=document.getElementById('provMaxStreams');if(_msC)_msC.value='';var _rtC=document.getElementById('provReadTimeout');if(_rtC)_rtC.value='';var _ts=document.getElementById('provType');if(_ts)_ts.value='';var _urlR=document.getElementById('provUrl');if(_urlR){_urlR.disabled=false;_urlR.placeholder='https://api.openai.com/v1';}_selectedModels=[];_allDiscovered=[];_discFilter='';_discoverPage=0;_discoverPlan=null;_focusSearch=false;_editingProvider=null;renderSelected();refreshTestModelOptions();document.getElementById('testResult').style.display='none';document.getElementById('discoveryResult').style.display='none';document.getElementById('provSaveBtn').disabled=true}
+function showAddProvForm(){document.getElementById('provForm').style.display='block';document.getElementById('provName').value='';document.getElementById('provUrl').value='';document.getElementById('provKeyVal').value='';var _msC=document.getElementById('provMaxStreams');if(_msC)_msC.value='';var _rtC=document.getElementById('provReadTimeout');if(_rtC)_rtC.value='';var _ts=document.getElementById('provType');if(_ts)_ts.value='';if(typeof _provTypeSummary==='function')_provTypeSummary();var _urlR=document.getElementById('provUrl');if(_urlR){_urlR.disabled=false;_urlR.placeholder='https://api.openai.com/v1';}_selectedModels=[];_allDiscovered=[];_discFilter='';_discoverPage=0;_discoverPlan=null;_focusSearch=false;_editingProvider=null;renderSelected();refreshTestModelOptions();document.getElementById('testResult').style.display='none';document.getElementById('discoveryResult').style.display='none';document.getElementById('provSaveBtn').disabled=true}
 
 function hideAddProvForm(){document.getElementById('provForm').style.display='none'}
 
@@ -318,7 +337,7 @@ function testProvider(){var r=document.getElementById('testResult');r.style.disp
   // sign-in into a bogus "Authentication failed" 401.
   var _subscription=_provIsSubscription();r.style.color='hsl(var(--amber-fg))';var name=document.getElementById('provName').value.trim();var msel=document.getElementById('provTestModel');var model=msel&&msel.value?msel.value:(_selectedModels[0]||'default');api('POST','/api/providers/test',{api_base:_subscription?'':document.getElementById('provUrl').value,provider:name,model:model}).then(function(d){if(d.ok){r.textContent='Connected — model: '+d.model;r.style.color='hsl(var(--green-fg))';document.getElementById('provSaveBtn').disabled=false}else{var msg=d.error||('HTTP '+(d.status||'?')+' failed');var hint='';if(d.code==='MODEL_NOT_IN_PLAN'||d.code==='permission_error'){hint='<div style="margin-top:0.25rem;font-size:0.6875rem;color:hsl(var(--muted-foreground))">This model isn\u2019t covered by your current plan \u2014 pick another model, upgrade, or use extra on-demand usage.</div>'}else if(d.code==='unsupported_model'){hint='<div style="margin-top:0.25rem;font-size:0.6875rem;color:hsl(var(--muted-foreground))">This model uses the Anthropic /provider/v1/messages shape \u2014 it can\u2019t be reached via /chat/completions.</div>'}r.innerHTML=msg+hint;r.style.color='hsl(var(--red-fg))'}})}
 
-function editProvider(name){_editingProvider=name;api('GET','/api/providers').then(function(d){var p=(d.providers||{})[name];if(!p)return;showAddProvFormForEdit();document.getElementById('provName').value=name;document.getElementById('provUrl').value=p.api_base||'';document.getElementById('provKeyVal').value='';var _msEl=document.getElementById('provMaxStreams');if(_msEl)_msEl.value=(p.max_streams==null?'':String(p.max_streams));var _rtEl=document.getElementById('provReadTimeout');if(_rtEl)_rtEl.value=(p.read_timeout_s==null?'':String(p.read_timeout_s));var tsel=document.getElementById('provType');if(tsel)tsel.value=p.type_declared?(p.type||''):'';_selectedModels=(p.models||[]).slice();_allDiscovered=[];_discFilter='';_discoverPage=0;_discoverPlan=null;renderSelected();refreshTestModelOptions();document.getElementById('provSaveBtn').disabled=false;if(typeof refreshProviderIdentity==='function')refreshProviderIdentity()})}
+function editProvider(name){_editingProvider=name;api('GET','/api/providers').then(function(d){var p=(d.providers||{})[name];if(!p)return;showAddProvFormForEdit();document.getElementById('provName').value=name;document.getElementById('provUrl').value=p.api_base||'';document.getElementById('provKeyVal').value='';var _msEl=document.getElementById('provMaxStreams');if(_msEl)_msEl.value=(p.max_streams==null?'':String(p.max_streams));var _rtEl=document.getElementById('provReadTimeout');if(_rtEl)_rtEl.value=(p.read_timeout_s==null?'':String(p.read_timeout_s));var tsel=document.getElementById('provType');if(tsel)tsel.value=p.type_declared?(p.type||''):'';if(typeof _provTypeSummary==='function')_provTypeSummary();_selectedModels=(p.models||[]).slice();_allDiscovered=[];_discFilter='';_discoverPage=0;_discoverPlan=null;renderSelected();refreshTestModelOptions();document.getElementById('provSaveBtn').disabled=false;if(typeof refreshProviderIdentity==='function')refreshProviderIdentity()})}
 
 // Like showAddProvForm() but keeps the editing state (original name).
 function showAddProvFormForEdit(){document.getElementById('provForm').style.display='block';document.getElementById('provKeyVal').value='';document.getElementById('testResult').style.display='none';document.getElementById('discoveryResult').style.display='none'}

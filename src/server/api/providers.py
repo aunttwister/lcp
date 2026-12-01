@@ -158,6 +158,13 @@ class ProviderEndpoints:
             provider_data["wire"] = "agy_acp"
         if isinstance(body.get("interactive_only"), bool):
             provider_data["interactive_only"] = body["interactive_only"]
+        elif provider_data.get("wire") == "agy_acp":
+            # A subscription row saved from the FORM sends no interactive_only
+            # flag (it was only ever carried by the preset), so the consumer-quota
+            # gate silently applied to nothing and the pipeline would serve an
+            # automated caller a subscription it is not allowed to burn. The wire
+            # IS the fact: agy_acp means interactive-only.
+            provider_data["interactive_only"] = True
 
         if body.get("max_streams"):
             try:
@@ -263,6 +270,10 @@ class ProviderEndpoints:
             pdata["wire"] = body["wire"].strip().lower()
         elif str(body.get("type") or "").strip().lower() == "gemini":
             pdata["wire"] = "agy_acp"
+        if isinstance(body.get("interactive_only"), bool):
+            pdata["interactive_only"] = body["interactive_only"]
+        elif pdata.get("wire") == "agy_acp":
+            pdata["interactive_only"] = True
         if isinstance(body.get("interactive_only"), bool):
             pdata["interactive_only"] = body["interactive_only"]
         if "max_streams" in body:

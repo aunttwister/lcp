@@ -96,6 +96,10 @@
 </div>
 
 <div class="card" id="provForm" style="display:none;margin-bottom:1rem">
+  <!-- One line that says what KIND of provider is being configured. The form
+       greys out fields per type, and greyed fields with no explanation read as
+       "broken"; this states the credential model in words instead. -->
+  <div class="form-help" id="provTypeSummary" style="margin:0 0 0.75rem 0;font-size:0.75rem"></div>
   <div class="form-row">
     <div class="form-field">
       <label class="form-label" for="provName">Provider name</label>
@@ -110,6 +114,7 @@
         <option value="opencode">opencode</option>
         <option value="deepseek">deepseek</option>
         <option value="local">local</option>
+        <option value="anthropic">anthropic</option>
         <option value="gemini">gemini (subscription — Google sign-in)</option>
         <option value="gemini_api">gemini-api (API key)</option>
       </select>

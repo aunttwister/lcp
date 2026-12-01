@@ -181,3 +181,89 @@ def test_sign_out_never_touches_the_binary(tmp_path, monkeypatch):
     out = agy_identity.sign_out("gemini-sub")
     assert out["ok"], out
     assert b.is_file(), "sign-out removed the agy binary — that is remove_identity's job"
+
+
+# ── audit findings (operator: "revise the entire process and see if we have any holes") ──
+
+def test_every_preset_declares_a_type():
+    """A preset without a type saves an UNTYPED row.
+
+    An untyped row resolves its vendor from its NAME, so a provider called
+    ``claude-work`` gets no plugin, no pricing and no credits card while looking
+    perfectly configured. Five of the seven presets shipped without a type.
+    """
+    from src.api.cost_plugins.base import CostPluginsComponent
+    comp = CostPluginsComponent.__new__(CostPluginsComponent)
+    factories = comp._build_factories(engine=None, enabled=None)
+    missing = []
+    for key, build in factories.items():
+        preset = build().preset
+        if preset is None:
+            continue
+        if not preset.get("type"):
+            missing.append(key)
+    assert not missing, f"presets with no declared type: {missing}"
+
+
+def test_every_preset_type_is_selectable_in_the_form():
+    """The hole the operator hit: a preset whose type the Type select cannot hold.
+
+    Picking such a preset leaves the select showing nothing (or the previous
+    value), the row saves untyped, and the provider then behaves as whichever
+    vendor its name happens to suggest.
+    """
+    import re
+    from src.api.cost_plugins.base import CostPluginsComponent
+    tpl = (ROOT / "src/ui/templates/jinja/sections/sec_providers.html").read_text()
+    block = tpl.split('id="provType"')[1].split("</select>")[0]
+    offered = {v for v in re.findall(r'<option value="([a-z_]+)">', block) if v}
+    comp = CostPluginsComponent.__new__(CostPluginsComponent)
+    required = set()
+    for key, build in comp._build_factories(engine=None, enabled=None).items():
+        preset = build().preset or {}
+        if preset.get("type"):
+            required.add(preset["type"])
+    assert required <= offered, (
+        f"preset types not selectable in the form: {sorted(required - offered)}"
+    )
+
+
+def test_commandcode2_does_not_publish_a_second_preset():
+    """Operator: "remove commandcode2 preset, we need only commandcode".
+
+    It was the same duplicate as gemini-sub: a provider row named commandcode2 of
+    type commandcode republishing the identical preset.
+    """
+    from src.api.cost_plugins.base import PluginRegistry
+    from src.api.cost_plugins.commandcode import CommandCodeCostPlugin
+    reg = PluginRegistry()
+    reg.register(CommandCodeCostPlugin())
+    reg.add_bound("commandcode2", CommandCodeCostPlugin())
+    assert sorted(reg.presets) == ["commandcode"], list(reg.presets)
+
+
+def test_a_subscription_saved_from_the_form_stays_interactive_only():
+    """The gate was only ever carried by the preset.
+
+    The form sends `type`, not `interactive_only`, so a subscription created or
+    edited in the UI lost the consumer-quota gate and would happily serve an
+    automated caller. The wire IS the fact: agy_acp means interactive-only.
+    """
+    src = (ROOT / "src/server/api/providers.py").read_text()
+    create = src.split("def _serve_provider_create")[1].split("def _serve_provider_update")[0]
+    update = src.split("def _serve_provider_update")[1].split("def _serve_provider_delete")[0]
+    for name, body in (("create", create), ("update", update)):
+        assert 'wire") == "agy_acp"' in body, name
+        assert '"interactive_only"] = True' in body, (
+            f"{name} does not derive interactive_only from the wire"
+        )
+
+
+def test_the_form_explains_the_selected_type():
+    """UX: greyed fields with no explanation read as a broken form."""
+    html = _render()
+    assert 'id="provTypeSummary"' in html
+    assert "_provTypeSummary" in html
+    for phrase in ("Subscription — signs in a Google account",
+                   "API key — Google AI Studio key over HTTP"):
+        assert phrase in html, phrase
