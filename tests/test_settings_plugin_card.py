@@ -76,3 +76,29 @@ def test_it_says_when_it_is_downloading_the_binary(cfg, engine):
     """280 MB with no message is indistinguishable from a hang."""
     html = page(cfg, engine)
     assert "280 MB" in html
+
+
+def test_the_card_carries_the_sign_in_flow(cfg, engine):
+    """Sign-in happens at enable: URL link, code box, submit — not a docker command."""
+    html = page(cfg, engine)
+    for marker in ('id="agyLogin"', 'id="agyLoginUrl"', 'id="agyLoginCode"',
+                   'id="agyLoginSubmit"', 'id="agyLoginCancel"'):
+        assert marker in html, marker
+
+
+def test_the_card_talks_to_the_login_endpoint(cfg, engine):
+    html = page(cfg, engine)
+    assert "/api/settings/plugins/login" in html
+
+
+def test_the_card_shows_the_audit_strip(cfg, engine):
+    """The operator asked to SEE install/uninstall happen; the strip is where."""
+    html = page(cfg, engine)
+    assert 'id="pluginEvents"' in html
+    assert "Recent changes" in html
+
+
+def test_the_strip_renders_install_and_toggle_facts(cfg, engine):
+    """The formatter must turn audit rows into human lines, not JSON."""
+    html = page(cfg, engine)
+    assert "agy" in html and "installed or removed" in html
