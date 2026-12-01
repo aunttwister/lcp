@@ -61,12 +61,20 @@ function ipFmt(v) {
 }
 
 function ipRender(p) {
-  document.getElementById('ipCount').textContent = p.count;
-  document.getElementById('ipProfiles').textContent = p.profiles.length ? p.profiles.join(', ') : '0';
-  document.getElementById('ipProviders').textContent = p.providers.length ? p.providers.join(', ') : '0';
-  document.getElementById('ipOldest').textContent = p.items.length ? p.items[0].elapsed_s + 's' : '—';
+  // The in-flight cards/table belong to /traffic. The standalone pop-out window
+  // carries the panel only, so every element here is optional: a missing one
+  // must skip its own update rather than throw and take the transcript with it.
+  var set = function (id, val) {
+    var n = document.getElementById(id);
+    if (n) n.textContent = val;
+  };
+  set('ipCount', p.count);
+  set('ipProfiles', p.profiles.length ? p.profiles.join(', ') : '0');
+  set('ipProviders', p.providers.length ? p.providers.join(', ') : '0');
+  set('ipOldest', p.items.length ? p.items[0].elapsed_s + 's' : '—');
 
   var tbody = document.getElementById('ipRows');
+  if (!tbody) return;
   tbody.textContent = '';
   p.items.forEach(function (it) {
     var tr = document.createElement('tr');
@@ -89,12 +97,22 @@ function ipRender(p) {
     });
     tbody.appendChild(tr);
   });
-  document.getElementById('ipEmpty').style.display = p.items.length ? 'none' : '';
+  var empty = document.getElementById('ipEmpty');
+  if (empty) empty.style.display = p.items.length ? 'none' : '';
+}
+
+// One poll serves both the in-flight table and the open transcript. The
+// standalone window has no table, so it skips the fetch entirely rather than
+// polling /api/in-progress for a table that is not on the page.
+var IP_POLL_MS = 2000;
+function ipPolling() {
+  return !!document.getElementById('ipRows');
 }
 
 // Self-scheduling: the next poll is booked from the END of the previous one, so a
 // slow response cannot stack requests. A stopped gateway cannot hot-loop this.
 async function ipPoll() {
+  if (!ipPolling()) return;
   try {
     var r = await fetch('/api/in-progress', {headers: {'Accept': 'application/json'}});
     if (r.ok) ipRender(await r.json());
@@ -710,6 +728,22 @@ var CONV_EMPTY_HINT = 'Click a row in the table — the conversation opens here 
 var convPanelEl = document.getElementById('convPanel');
 var convBackdropEl = document.getElementById('convBackdrop');
 
+// ── Pop-out ─────────────────────────────────────────────────────────────────
+// The header's Pop out link opens /conversations/view?cid=… in a named window.
+// One fixed window NAME, so clicking Pop out again reuses the same window
+// instead of stacking a new one per conversation; the href carries the cid, so
+// the window follows whatever the panel is showing.
+var convPopoutEl = document.getElementById('convPanelPopout');
+
+function convSetPopout(cid) {
+  if (!convPopoutEl) return;
+  convPopoutEl.href = '/conversations/view' + (cid ? '?cid=' + encodeURIComponent(cid) : '');
+}
+
+// A standalone window has no table and therefore no selection to change: the
+// cid is the one it was opened with. Nothing else here applies.
+var CONV_STANDALONE = document.body.classList.contains('conv-standalone');
+
 function convPanelShow() {
   convPanelEl.classList.add('open');
   convBackdropEl.classList.add('open');
@@ -757,6 +791,7 @@ async function loadConversation(cid) {
   // new one does not have.
   CONV.cid = cid;
   CONV.lastSeq = 0;
+  convSetPopout(cid);
   auditBox.textContent = '';
   auditBox.appendChild(el('span', 'muted', 'Loading…'));
   msgsBox.textContent = '';
@@ -800,8 +835,10 @@ document.querySelectorAll('.conv-row').forEach(function (row) {
 });
 
 // Close/Reset: on mobile it dismisses the sheet; on desktop (lane always
-// visible) it resets the content to the empty-state hint.
+// visible) it resets the content to the empty-state hint. In the standalone
+// pop-out window there is nothing to reset — Close closes the window.
 document.getElementById('convPanelClose').addEventListener('click', function () {
+  if (CONV_STANDALONE) { window.close(); return; }
   if (!CONV_DESKTOP.matches) convPanelHide();
   convPanelSetEmpty();
 });
@@ -836,29 +873,35 @@ function convSetWidth(px, persist) {
   if (v) convSetWidth(v, false);
 })();
 
-var convDragging = false;
-convResizer.addEventListener('pointerdown', function (e) {
-  convDragging = true;
-  convResizer.classList.add('dragging');
-  convResizer.setPointerCapture(e.pointerId);
-  document.body.classList.add('conv-resizing');
-});
-convResizer.addEventListener('pointermove', function (e) {
-  if (!convDragging) return;
-  convSetWidth(window.innerWidth - e.clientX, false);
-});
-convResizer.addEventListener('pointerup', function (e) {
-  if (!convDragging) return;
-  convDragging = false;
-  convResizer.classList.remove('dragging');
-  convResizer.releasePointerCapture(e.pointerId);
-  document.body.classList.remove('conv-resizing');
-  convSetWidth(window.innerWidth - e.clientX, true);
-});
-convResizer.addEventListener('dblclick', function () {
-  document.body.style.removeProperty('--conv-width');
-  try { localStorage.removeItem('conv-panel-width'); } catch (e) { /* private mode */ }
-});
+// The standalone pop-out window has no splitter (its width IS the window), so
+// every listener here is conditional. Without this guard the block throws on a
+// null element and takes the bootstrap below it with it — the transcript would
+// never load at all.
+if (convResizer) {
+  var convDragging = false;
+  convResizer.addEventListener('pointerdown', function (e) {
+    convDragging = true;
+    convResizer.classList.add('dragging');
+    convResizer.setPointerCapture(e.pointerId);
+    document.body.classList.add('conv-resizing');
+  });
+  convResizer.addEventListener('pointermove', function (e) {
+    if (!convDragging) return;
+    convSetWidth(window.innerWidth - e.clientX, false);
+  });
+  convResizer.addEventListener('pointerup', function (e) {
+    if (!convDragging) return;
+    convDragging = false;
+    convResizer.classList.remove('dragging');
+    convResizer.releasePointerCapture(e.pointerId);
+    document.body.classList.remove('conv-resizing');
+    convSetWidth(window.innerWidth - e.clientX, true);
+  });
+  convResizer.addEventListener('dblclick', function () {
+    document.body.style.removeProperty('--conv-width');
+    try { localStorage.removeItem('conv-panel-width'); } catch (e) { /* private mode */ }
+  });
+}
 
 // Keep the open-state honest across viewport flips: dropping to mobile hides
 // the sheet (a drag-open lane must not land covering the table after a
@@ -881,6 +924,14 @@ if (!CONV_DESKTOP.matches) convPanelHide();
 // mobile the sheet stays closed until a row is tapped — covering the table on
 // load would be a modal, and modal behaviour was rejected.
 (function () {
+  if (CONV_STANDALONE) {
+    // Pop-out window: the cid came from the URL. No table, no selection, no
+    // empty state — load it and stop the tail poll from fighting the close.
+    var cid = new URLSearchParams(window.location.search).get('cid');
+    if (cid) { loadConversation(cid); return; }
+    convPanelSetEmpty();
+    return;
+  }
   if (!CONV_DESKTOP.matches) { convPanelSetEmpty(); return; }
   var first = document.querySelector('.conv-row');
   if (first) first.click();

@@ -74,6 +74,17 @@ class DashboardEndpoints:
         from ...ui.pages import render_traffic_page
         self._send_html(render_traffic_page(self.config, self.engine, self._qs(), self._host_headers()))
 
+    def _serve_conversation_view_page(self):
+        """One conversation, full window — the panel's "Pop out" target.
+
+        ``?cid=`` picks the conversation. Deliberately NOT auth-gated separately
+        or rendered differently from the /traffic lane: it is the same aside and
+        the same script, so the pop-out cannot show something the lane would not.
+        """
+        from ...ui.pages import render_conversation_standalone
+        self._send_html(render_conversation_standalone(
+            self.config, self.engine, self._qs(), self._host_headers()))
+
     def _serve_spend_page(self):
         """Server-rendered unified Spend & Alerts page (?tab=usage|budgets|alerts)."""
         from ...ui.pages import render_spend_page
