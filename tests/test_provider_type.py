@@ -24,6 +24,7 @@ silent:
 """
 
 import json
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -51,7 +52,10 @@ def _engine_and_rows(rows):
     Base.metadata.create_all(engine, tables=[Base.metadata.tables["requests"]])
     for row in rows:
         defaults = {
-            "timestamp": "2026-11-02T12:00:00",
+            # Relative, not pinned: fetch_summary's "monthly" window is the
+            # CURRENT calendar month, so a hard-coded past date makes the
+            # monthly assertions fail on the first day of the next month.
+            "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT12:00:00"),
             "profile": "default",
             "model": "deepseek-v4-pro",
             "provider": "commandcode",
