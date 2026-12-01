@@ -2428,6 +2428,28 @@ tr.log-row-failed td.num { opacity: 0.55; }
 .conv-messages .conv-scroll,
 #convMessages > .conv-scroll { display: flex; flex-direction: column; align-items: stretch; }
 
+/* ── "N new messages" pill ────────────────────────────────────────────────
+   The live tail appends without moving the viewport when the operator has
+   scrolled up, so arrival has to be announced rather than shown: a new turn
+   landing silently below the fold is the same as no live update at all.
+
+   Sticky, not fixed: it rides the bottom of the scrolling panel body and
+   disappears with it, so it cannot outlive the transcript it belongs to. It is
+   a BUTTON — the label is an action ("jump to latest"), and an unclickable
+   notice would be a dead end. No animation: the panel already polls, and a
+   pulse on a thing that appears on every burst reads as alarm. */
+.conv-new-pill {
+  position: sticky; bottom: 0.25rem; align-self: center; margin: 0.25rem auto;
+  display: block; width: fit-content; z-index: 2;
+  border-radius: 999px; padding: 0.3rem 0.75rem;
+  background: hsl(var(--primary)); color: hsl(var(--primary-foreground, 0 0% 100%));
+  border: 1px solid hsl(var(--primary)); font-weight: 600;
+  box-shadow: 0 2px 10px hsl(0 0% 0% / 0.35);
+}
+.conv-new-pill[hidden] { display: none; }
+.conv-new-pill:hover { filter: brightness(1.1); }
+.conv-new-pill:focus-visible { outline: 2px solid hsl(var(--ring, 217.2, 91.2%, 59.8%)); outline-offset: 2px; }
+
 /* ── Unified-diff view (old in red, new in green) ──
    Assistant patch-messages render as one monospaced block, per line: removed
    lines tinted red with a "-", added tinted green with a "+", @@ hunks
