@@ -28,9 +28,15 @@ report touching it. ``get_pricing()`` therefore returns None and
 "subscription valuation" is a separate, later decision for the operator.
 """
 
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
 
+from sqlalchemy import func
+
+from ..logging_config import get_logger
 from .base import CostPlugin, get_registry
+
+logger = get_logger("lcp.cost.gemini_sub")
 
 #: Models the plugin claims for this account family. Two claims are separate:
 #: this list says "these ids exist on this surface"; ``get_pricing()`` below
@@ -92,6 +98,170 @@ class GeminiSubCostPlugin(CostPlugin):
 
     def calculate_cost(self, model: str, usage: dict) -> Optional[float]:
         """None: spend on this provider is not computable from token counts."""
+        return None
+
+    # ── Engine binding (for reading the gateway's own requests ledger) ──────
+
+    def __init__(self, engine: Any = None) -> None:
+        self._engine = engine
+
+    def set_engine(self, engine: Any) -> None:
+        """Bind the gateway SQLAlchemy engine for ledger queries."""
+        self._engine = engine
+
+    def _ensure_engine(self) -> Any:
+        if self._engine is None:
+            raise RuntimeError(
+                "GeminiSub plugin has no gateway engine — call set_engine() "
+                "or pass engine= to the constructor before querying."
+            )
+        return self._engine
+
+    def _gw_session(self):
+        from ..models import get_session
+        return get_session(self._ensure_engine())
+
+    # ── Usage history (from the gateway requests table) ─────────────────────
+    # A flat subscription has no vendor usage API (agy exposes no counters), so
+    # the only honest source is the gateway's OWN ledger: every routed turn is
+    # logged with its provider name and estimated token counts. These are
+    # estimates (chars/4 at the ACP boundary), not billed tokens — reported as
+    # such, never dressed up as a price.
+
+    def fetch_usage(self,
+                    start_date: Optional[str] = None,
+                    end_date: Optional[str] = None) -> list[dict]:
+        """Daily aggregates for this subscription from the gateway DB."""
+        if self._engine is None:
+            return []
+
+        from ..models import Request as RequestModel
+
+        try:
+            with self._gw_session() as session:
+                q = session.query(
+                    func.substr(RequestModel.timestamp, 1, 10).label("day"),
+                    RequestModel.model,
+                    RequestModel.provider,
+                    func.coalesce(func.sum(RequestModel.prompt_tokens), 0).label("prompt_tokens"),
+                    func.coalesce(func.sum(RequestModel.completion_tokens), 0).label("completion_tokens"),
+                    func.coalesce(func.sum(RequestModel.cache_hit_tokens), 0).label("cache_hit_tokens"),
+                    func.coalesce(func.sum(RequestModel.cache_miss_tokens), 0).label("cache_miss_tokens"),
+                    func.coalesce(func.sum(RequestModel.cost), 0).label("cost"),
+                    func.count(RequestModel.id).label("request_count"),
+                ).filter(
+                    RequestModel.provider == self.provider,
+                    RequestModel.success == 1,
+                )
+
+                if start_date:
+                    q = q.filter(RequestModel.timestamp >= start_date)
+                if end_date:
+                    q = q.filter(RequestModel.timestamp <= (end_date + "T23:59:59"))
+
+                q = q.group_by("day").order_by("day")
+                rows = q.all()
+
+            result: list[dict] = []
+            for r in rows:
+                result.append({
+                    "date": r.day,
+                    "model": r.model or "unknown",
+                    "provider": r.provider or self.provider,
+                    "prompt_tokens": int(r.prompt_tokens),
+                    "completion_tokens": int(r.completion_tokens),
+                    "cache_hit_tokens": int(r.cache_hit_tokens),
+                    "cache_miss_tokens": int(r.cache_miss_tokens),
+                    "cost": round(float(r.cost), 8),
+                    "request_count": int(r.request_count),
+                })
+
+            logger.debug("usage_fetched", provider=self.provider, days=len(result))
+            return result
+        except Exception as exc:
+            logger.warning("usage_query_failed", provider=self.provider, error=str(exc))
+            return []
+
+    def fetch_summary(self) -> Optional[dict]:
+        """Daily/weekly/monthly tokens + requests from the gateway DB (cost $0)."""
+        if self._engine is None:
+            return None
+
+        from ..models import Request as RequestModel
+
+        try:
+            with self._gw_session() as session:
+                now = datetime.now(timezone.utc)
+                thresholds: dict[str, str] = {
+                    "daily": (now - timedelta(days=1)).strftime("%Y-%m-%d"),
+                    "weekly": (now - timedelta(days=7)).strftime("%Y-%m-%d"),
+                    "monthly": now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+
+                result: dict[str, dict] = {}
+                for period_label, cutoff in thresholds.items():
+                    row = session.query(
+                        func.coalesce(
+                            func.sum(RequestModel.prompt_tokens + RequestModel.completion_tokens),
+                            0,
+                        ).label("tokens"),
+                        func.coalesce(func.sum(RequestModel.cost), 0).label("cost"),
+                        func.count(RequestModel.id).label("requests"),
+                    ).filter(
+                        RequestModel.provider == self.provider,
+                        RequestModel.success == 1,
+                        RequestModel.timestamp >= cutoff,
+                    ).first()
+
+                    if row:
+                        result[period_label] = {
+                            "tokens": int(row.tokens),
+                            "cost": round(float(row.cost), 8),
+                            "requests": int(row.requests),
+                        }
+                    else:
+                        result[period_label] = {"tokens": 0, "cost": 0.0, "requests": 0}
+
+            return result
+        except Exception as exc:
+            logger.warning("summary_query_failed", provider=self.provider, error=str(exc))
+            return None
+
+    # ── Subscription snapshot (flat-rate; computed from the ledger) ─────────
+
+    def fetch_subscription(self) -> Optional[dict]:
+        """Flat-rate subscription snapshot — there is no vendor API to read.
+
+        A consumer Gemini subscription is flat-rate: Google exposes no quota,
+        allowance window or usage counter to the ``agy`` binary (``agy`` only
+        reports sign-in/version), so there is no percentage to draw and no
+        per-token price to attribute. What IS honest is the gateway's own
+        ledger — how many turns and estimated tokens this subscription served
+        per window — so the snapshot returns exactly that, plus the reasons,
+        and never invents a price, a cap or a reset time.
+        """
+        summary = self.fetch_summary()
+        if summary is None:
+            return None
+        return {
+            "billing": "flat",
+            "metered": False,
+            "summary": summary,
+            "note": (
+                "Flat-rate subscription — no per-token price and no allowance "
+                "window. Google exposes no usage counters to the agy binary, so "
+                "tokens are estimated at the ACP boundary (chars/4) and spend is "
+                "reported as not computable rather than a fabricated number."
+            ),
+        }
+
+    # ── Balance (not available) ─────────────────────────────────────────────
+
+    def supports_balance(self) -> bool:
+        """A flat subscription exposes no credit balance to read."""
+        return False
+
+    def fetch_balance(self) -> Optional[dict]:
         return None
 
     # ── the two plugin-backed surfaces the UI needs (no api_base exists) ────

@@ -332,7 +332,7 @@ class HealthEndpoints:
     def _serve_providers_health_api(self):
         """GET /api/providers/health — all provider health with uptime + failures."""
         cb = _ep.resolve_service("circuit_breaker", fallback=_ep.get_circuit_breaker)
-        summary = {"total": 0, "healthy": 0, "degraded": 0, "dead": 0}
+        summary = {"total": 0, "healthy": 0, "degraded": 0, "dead": 0, "unprobeable": 0}
         providers_out: dict[str, dict] = {}
 
         for key, h in cb.get_all_health().items():
@@ -383,6 +383,39 @@ class HealthEndpoints:
                 "uptime_30d": self._uptime_for(provider, profile, 24 * 30),
                 "failures_24h": self._failure_breakdown(provider, profile, 24),
             }
+
+        # A pair the prober deliberately does NOT probe (a stdio wire has no HTTP
+        # endpoint to call) must still appear. It is not healthy — nothing
+        # answered — and it is not absent: it was assessed and found
+        # unprobeable by design. Without this, Provider Health showed "no data"
+        # for gemini-sub forever, which reads as "the monitor is broken" rather
+        # than "this provider cannot be probed".
+        try:
+            prober = self._prober()
+            for (prov, url, prof), why in prober.skipped_pairs().items():
+                key = f"{prov}/{prof}"
+                if key in providers_out:
+                    continue
+                summary["total"] += 1
+                summary["unprobeable"] += 1
+                providers_out[key] = {
+                    "provider": prov,
+                    "profile": prof,
+                    "base_url": url,
+                    "status": "unprobeable",
+                    "manual_override": None,
+                    "failures": 0,
+                    "last_success": None,
+                    "last_failure": None,
+                    "last_failure_reason": why,
+                    "tripped_until": None,
+                    "uptime_24h": None,
+                    "uptime_7d": None,
+                    "uptime_30d": None,
+                    "failures_24h": {},
+                }
+        except Exception:  # noqa: BLE001 — never 500 the health page
+            pass
 
         self._send_json({"summary": summary, "providers": providers_out})
 

@@ -631,7 +631,7 @@ class CostPluginsComponent(Component):
             "llamacpp": lambda: LlamaCppCostPlugin(),
             "commandcode": lambda: CommandCodeCostPlugin(engine=engine),
             "anthropic": lambda: AnthropicCostPlugin(),
-            "gemini": lambda: GeminiSubCostPlugin(),
+            "gemini": lambda: GeminiSubCostPlugin(engine=engine),
             # A DIFFERENT vendor surface, not a rename: the subscription signs in
             # a Google account through the agy binary, while gemini_api is an AI
             # Studio key over HTTP. Separate keys so a provider's type selects

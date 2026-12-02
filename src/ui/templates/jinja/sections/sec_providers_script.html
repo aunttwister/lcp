@@ -415,9 +415,11 @@ function phEsc(s){
     .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
     .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
-function phSev(st){ return st === 'dead' ? 2 : st === 'degraded' ? 1 : st === 'healthy' ? 0 : 3; }
+function phSev(st){ return st === 'dead' ? 2 : st === 'degraded' ? 1 : st === 'healthy' ? 0
+                  : st === 'unprobeable' ? 3 : 3; }
 function phDot(st){
-  var cls = st === 'healthy' ? 'ok' : st === 'degraded' ? 'warn' : st === 'dead' ? 'dead' : 'none';
+  var cls = st === 'healthy' ? 'ok' : st === 'degraded' ? 'warn' : st === 'dead' ? 'dead'
+          : st === 'unprobeable' ? 'none' : 'none';
   return '<span class="ph-dot ph-dot-' + cls + '"></span>';
 }
 function phId(s){ return String(s).replace(/[^a-zA-Z0-9]/g, '_'); }
@@ -611,10 +613,18 @@ function phRender(){
       var sid = 'phc-' + phId(prof) + '-' + phId(prov);
       PH.index[sid] = {prof:prof, prov:prov};
       var pressed = (PH.sel && PH.sel.prof === prof && PH.sel.prov === prov) ? 'true' : 'false';
+      // "unprobeable" is a verdict, not a fault and not an absence: the pair was
+      // assessed and found to have no HTTP endpoint to call (a stdio/subscription
+      // wire). Say that in words, and keep the full reason in the tooltip —
+      // rendering the raw enum would be jargon, rendering "no data" would be a lie.
+      var label = st, tip2 = prof + ' / ' + prov + ' — click for actions';
+      if(st === 'unprobeable'){
+        label = 'not probeable';
+        tip2 = prof + ' / ' + prov + ' — ' + (worst.h.last_failure_reason || 'no HTTP endpoint to probe');
+      }
       rows += '<td><button type="button" class="ph-cell" id="' + sid + '" aria-pressed="' + pressed
-           +  '" onclick="phSelect(\'' + sid + '\')" title="'
-           +  phEsc(prof + ' / ' + prov + ' — click for actions') + '">'
-           +  phDot(st) + phEsc(st) + extra + '</button></td>';
+           +  '" onclick="phSelect(\'' + sid + '\')" title="' + phEsc(tip2) + '">'
+           +  phDot(st) + phEsc(label) + extra + '</button></td>';
     });
 
     rows += '<td style="text-align:center"><button type="button" class="ph-cell ph-chainbtn"'

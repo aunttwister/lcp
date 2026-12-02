@@ -102,7 +102,8 @@ def _resolve_pricing(config, provider: str, model: str) -> dict | None:
 
     Order: config (the gateway config's ``pricing:`` section) → cost-plugin
     registry (e.g. Command Code's built-in pricing) → None
-    (``estimate_from_request`` then uses default rates).
+    (``estimate_from_request`` then reports the request unpriced — a $0
+    estimate with ``priced: False`` — instead of fabricating a rate).
 
     Returns ``None`` instead of raising so a missing pricing entry (e.g.
     commandcode absent from the config's ``pricing:`` section) does NOT turn a

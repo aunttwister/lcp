@@ -54,8 +54,17 @@ function pType(prov) {
   if (/^opencode/.test(prov)) return 'opencode';
   if (/^deepseek/.test(prov)) return 'deepseek';
   if (/^commandcode/.test(prov)) return 'commandcode';
+  if (/^gemini_api|^gemini-api/.test(prov)) return 'gemini_api';
+  if (/^gemini/.test(prov)) return 'gemini';
   if (/^llamacpp|^local/.test(prov)) return 'local';
   return '';
+}
+
+// The token-vs-cost axis: a flat-rate subscription (gemini) has no per-token
+// price, so like a self-hosted engine its charts and tables are drawn in
+// tokens, never in a fabricated dollar figure.
+function isTokenType(t) {
+  return t === 'local' || t === 'gemini';
 }
 
 var TYPE_NOTES = {
@@ -63,7 +72,10 @@ var TYPE_NOTES = {
   opencode: 'Vendor account — credits, plan windows and console-reported usage.',
   deepseek: 'Vendor account — prepaid balance plus the gateway\u2019s own cache-hit savings.',
   local: 'Self-hosted engine — no credits and no allowance. Spend is $0; this panel shows the tokens served, '
-       + 'the engine\u2019s own state, and what those tokens would have cost on a cloud lane.'
+       + 'the engine\u2019s own state, and what those tokens would have cost on a cloud lane.',
+  gemini: 'Google subscription — flat-rate, not metered per token. Tokens are estimated at the ACP boundary; '
+        + 'spend is reported as not computable.',
+  gemini_api: 'Gemini AI Studio — metered API key, no subscription sign-in.'
 };
 
 function typeBanner(prov) {
@@ -208,6 +220,45 @@ function localPanelHtml(prov, stats, eng, label) {
     '<div class="lp-note" style="margin-top:0.5rem">Velocity is the engine\u2019s own counter and cumulative since it started, not per window \u2014 ' +
       'the gateway\u2019s latency column is one HTTP hop and records time to first byte, so it cannot measure local tokens/second.</div>' +
   '</div>';
+}
+
+// ── The Gemini subscription panel ──────────────────────────────────────────
+// A flat-rate subscription answers one question — how much did this
+// subscription serve in the window — and answers it honestly: no per-token
+// price, no allowance bar, no fabricated dollar figure. The real number is the
+// gateway's own ledger (estimated tokens + turn count). The note states that
+// Google exposes no counters and that spend is not computable.
+function geminiPanelHtml(prov, stats, sub) {
+  sub = sub || {};
+  var tot = stats.totals || {tokens: 0, requests: 0, prompt_tokens: 0, completion_tokens: 0, latency_ms: 0};
+  var note = sub.note || 'Flat-rate subscription — not metered per token.';
+  var sum = sub.summary || {};
+  var avgLat = (tot.requests > 0) ? Math.round(tot.latency_ms / tot.requests) : 0;
+
+  var cards = '<div class="stat-card"><div class="label">Estimated tokens (window)</div>'
+    + '<div class="value">' + formatTokens(tot.tokens) + '</div>'
+    + '<div class="sub">' + formatTokens(tot.prompt_tokens) + ' in / ' + formatTokens(tot.completion_tokens) + ' out · chars/4 at the ACP boundary</div></div>'
+    + '<div class="stat-card"><div class="label">Turns</div>'
+    + '<div class="value">' + (tot.requests || 0).toLocaleString() + '</div>'
+    + '<div class="sub">' + (avgLat ? 'avg ' + avgLat + ' ms' : 'this window') + '</div></div>';
+
+  var winCards = '';
+  if (sum && Object.keys(sum).length) {
+    var order = [['daily', 'Today'], ['weekly', '7 days'], ['monthly', 'This month']];
+    order.forEach(function (w) {
+      var p = sum[w[0]];
+      if (!p) return;
+      winCards += '<div class="stat-card"><div class="label">' + w[1] + ' · tokens</div>'
+        + '<div class="value">' + formatTokens(p.tokens) + '</div>'
+        + '<div class="sub">' + (p.requests || 0) + ' requests · spend not computable</div></div>';
+    });
+  }
+
+  return '<div class="stat-cards" style="margin-bottom:1rem">' + cards + '</div>'
+    + (winCards ? '<div class="stat-cards" style="margin-bottom:1rem">' + winCards + '</div>' : '')
+    + '<div class="stat-card" style="margin-bottom:1rem">'
+    + '<div class="label">Flat subscription</div>'
+    + '<div class="value" style="font-size:0.85rem;font-weight:400">' + escC(note) + '</div></div>';
 }
 
 window.refreshEngine = function (prov) {
@@ -459,6 +510,7 @@ var _gaugeSeries = {};
 var _engineCache = {};
 var _localStats = {};
 var _localLabel = {};
+var _geminiSub = {};
 
 // Draw the trend sparklines and the subscription gauges for every provider
 // panel. Called once after panelsDiv.innerHTML, and again on a range change so
@@ -473,8 +525,8 @@ function renderTrendAndGauges() {
     var sumEl = document.getElementById('spark-sum-' + prov);
     if (!sumEl) return;
     if (!info) { sumEl.textContent = ''; return; }
-    var isLocal = pType(prov) === 'local';
-    var fmt = isLocal
+    var isToken = isTokenType(pType(prov));
+    var fmt = isToken
       ? function (n) { return Math.round(n).toLocaleString() + ' tok'; }
       : function (n) { return '$' + n.toFixed(n < 1 ? 4 : 2); };
     // A flat series carries no trend; saying so beats "min X · max X · last X"
@@ -882,9 +934,9 @@ function buildPage(providers) {
             // so it costs no extra request and no new dependency. The series is
             // stashed in _sparkSeries and mounted after innerHTML, because a
             // canvas/pre cannot be drawn into a string.
-            var isLocalProv = vType === 'local';
+            var isToken = isTokenType(vType);
             var trendSeries = (stats.daily || []).map(function (d) {
-                return isLocalProv ? (d.tokens || 0) : (d.cost || 0);
+                return isToken ? (d.tokens || 0) : (d.cost || 0);
             });
             _sparkSeries[prov] = trendSeries;
             // The local panel folds the sparkline into its own first card, so it
@@ -896,7 +948,7 @@ function buildPage(providers) {
                 panelsHtml += '<div id="localCards-' + prov + '">'
                     + localPanelHtml(prov, stats, eng, _localLabel[prov]) + '</div>';
             } else {
-                var trendName = 'Daily spend';
+                var trendName = isToken ? 'Daily tokens' : 'Daily spend';
                 panelsHtml += '<div class="stat-cards" style="margin-bottom:1rem">' +
                     '<div class="stat-card" style="grid-column:1/-1">' +
                       '<div class="label">' + trendName + ' · last ' + trendSeries.length + ' days</div>' +
@@ -1160,6 +1212,10 @@ function buildPage(providers) {
                         panelsHtml += '<div class="usage-bars">' + ccBars + '</div>';
                     }
                 }
+            } else if (vType === 'gemini') {
+                _geminiSub[prov] = subscriptions[prov] || {};
+                panelsHtml += '<div id="geminiCards-' + prov + '">'
+                    + geminiPanelHtml(prov, stats, _geminiSub[prov]) + '</div>';
             } else if (vType === 'local') {
                 // ── Local panel: built above, in two cards ──
                 // The figures (tokens served, in/out, cache hit, cost, cloud
@@ -1172,7 +1228,7 @@ function buildPage(providers) {
                     '</div>';
             }
 
-            panelsHtml += '<div class="chart-wrap"><h3 style="font-size:0.85rem;margin-bottom:0.5rem" id="chartTitle-' + prov + '">' + (isLocalProv ? 'Daily Tokens (7 days)' : 'Daily Spending (7 days)') + '</h3><div style="height:250px"><canvas id="' + dailyChartId + '"></canvas></div></div>';
+            panelsHtml += '<div class="chart-wrap"><h3 style="font-size:0.85rem;margin-bottom:0.5rem" id="chartTitle-' + prov + '">' + (isToken ? 'Daily Tokens (7 days)' : 'Daily Spending (7 days)') + '</h3><div style="height:250px"><canvas id="' + dailyChartId + '"></canvas></div></div>';
 
             panelsHtml += '<div class="usage-duo">' +
                 '<div class="chart-wrap"><h3 style="font-size:0.85rem;margin-bottom:0.5rem">By Model</h3><div id="' + modelTableId + '"></div></div>' +
@@ -1187,12 +1243,12 @@ function buildPage(providers) {
 
         providers.forEach(function(prov, i) {
             var stats = statsList[i] || {daily:[], by_model:{}, by_profile:{}};
-            var isLocal = pType(prov) === 'local';
+            var isToken = isTokenType(pType(prov));
             // Initialize per-tab state on first load
             window._tabState[prov] = { range: String(INITIAL_DAYS), label: INITIAL_DAYS + ' days' };
-            renderDailyChart('chart-daily-' + prov, stats.daily, isLocal ? 'tokens' : 'cost');
-            renderBreakdownTable('table-model-' + prov, stats.by_model, 'Model', isLocal ? 'tokens' : 'cost');
-            renderBreakdownTable('table-profile-' + prov, stats.by_profile, 'Profile', isLocal ? 'tokens' : 'cost');
+            renderDailyChart('chart-daily-' + prov, stats.daily, isToken ? 'tokens' : 'cost');
+            renderBreakdownTable('table-model-' + prov, stats.by_model, 'Model', isToken ? 'tokens' : 'cost');
+            renderBreakdownTable('table-profile-' + prov, stats.by_profile, 'Profile', isToken ? 'tokens' : 'cost');
             // Each vendor panel reads the credential status of ITS OWN provider
             // key, so a second account of a vendor shows its own STORED/not-set
             // badge and never the first account's.
@@ -1217,9 +1273,9 @@ window.switchTab = function(prov) {
     // Restore this tab's saved chart title from state
     var st = window._tabState[prov];
     var titleEl = document.getElementById('chartTitle-' + prov);
-    var isLocalTab = pType(prov) === 'local';
+    var isTokenTab = isTokenType(pType(prov));
     if (titleEl && st && st.label) {
-        titleEl.textContent = (isLocalTab ? 'Daily Tokens (' : 'Daily Spending (') + st.label + ')';
+        titleEl.textContent = (isTokenTab ? 'Daily Tokens (' : 'Daily Spending (') + st.label + ')';
     }
     if (!st) {
         window._tabState[prov] = { range: '7', label: '7 days' };
@@ -1266,8 +1322,8 @@ window.applyDateRange = function(btnEl, provider, range) {
     window._tabState[provider] = { range: String(range), label: label };
 
     var titleEl = document.getElementById('chartTitle-' + provider);
-    var isLocal = pType(provider) === 'local';
-    if (titleEl) titleEl.textContent = (isLocal ? 'Daily Tokens (' : 'Daily Spending (') + label + ')';
+    var isToken = isTokenType(pType(provider));
+    if (titleEl) titleEl.textContent = (isToken ? 'Daily Tokens (' : 'Daily Spending (') + label + ')';
 
     fetch('/api/usage/stats?provider=' + encodeURIComponent(provider) + '&start=' + start + '&end=' + end)
         .then(function(r) { return r.json(); })
@@ -1276,22 +1332,25 @@ window.applyDateRange = function(btnEl, provider, range) {
             if (window._charts && window._charts[canvasKey]) {
                 window._charts[canvasKey].destroy();
             }
-            renderDailyChart(canvasKey, stats.daily || [], isLocal ? 'tokens' : 'cost');
-            renderBreakdownTable('table-model-' + provider, stats.by_model || {}, 'Model', isLocal ? 'tokens' : 'cost');
-            renderBreakdownTable('table-profile-' + provider, stats.by_profile || {}, 'Profile', isLocal ? 'tokens' : 'cost');
+            renderDailyChart(canvasKey, stats.daily || [], isToken ? 'tokens' : 'cost');
+            renderBreakdownTable('table-model-' + provider, stats.by_model || {}, 'Model', isToken ? 'tokens' : 'cost');
+            renderBreakdownTable('table-profile-' + provider, stats.by_profile || {}, 'Profile', isToken ? 'tokens' : 'cost');
             // Redraw the trend sparkline for this provider: the range just
             // changed, so the 7d picture must not stay up next to a 30d chart.
             _sparkSeries[provider] = (stats.daily || []).map(function (d) {
-                return isLocal ? (d.tokens || 0) : (d.cost || 0);
+                return isToken ? (d.tokens || 0) : (d.cost || 0);
             });
             // The local panel's headline figures are windowed too. Leaving them
             // on the old range under a new chart title is the same defect as a
             // 7d card set over a 30d bar chart.
-            if (isLocal) {
+            if (pType(provider) === 'local') {
                 _localStats[provider] = stats;
                 _localLabel[provider] = label;
                 var host = document.getElementById('localCards-' + provider);
                 if (host) host.innerHTML = localPanelHtml(provider, stats, _engineCache[provider], label);
+            } else if (pType(provider) === 'gemini') {
+                var ghost = document.getElementById('geminiCards-' + provider);
+                if (ghost) ghost.innerHTML = geminiPanelHtml(provider, stats, _geminiSub[provider] || {});
             }
             renderTrendAndGauges();
         })
