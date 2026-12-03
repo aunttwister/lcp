@@ -31,6 +31,7 @@ import logging
 import math
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -40,6 +41,43 @@ from typing import Callable, Iterable, Optional
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
+
+#: Byte ceiling agy applies to ONE ACP prompt before it truncates the TAIL.
+#:
+#: MEASURED, not guessed (2026-12-03, agy 1.5.21, probes at 32k/152k/182k/189.5k/
+#: 193.25k/197k/212k/272k/512k bytes). Every oversized probe reported a deficit of
+#: exactly ``sent - 191587`` bytes, so the cap is a constant, not a fraction:
+#:
+#:     193250 sent - 1663 truncated = 191587 kept
+#:     197000 sent - 5413 truncated = 191587 kept
+#:     272000 sent - 80413 truncated = 191587 kept
+#:     512000 sent - 320413 truncated = 191587 kept
+#:
+#: It is NOT ours to change: the marker is a Go format string compiled into the
+#: vendor binary (``<truncated %d bytes>`` at byte offset 110,662,685 of
+#: /app/data/tools/gemini-sub/bin/agy), and there is no flag or env var for it.
+#: So the only correct response is to never exceed it: decide what to drop
+#: ourselves, because agy drops the NEWEST bytes — the ones the model must act on.
+#:
+#: A future agy build that changes the ceiling is a config change: override per
+#: provider with ``prompt_byte_limit``.
+AGY_PROMPT_BYTE_LIMIT = 191_587
+
+#: Slack below the measured boundary. The cap is a hard cliff with no error, and
+#: the overhead of the ACP envelope is not byte-for-byte ours to model, so the
+#: budget aims strictly under it rather than at it.
+PROMPT_BYTE_MARGIN = 1_500
+
+#: Hindsight injects a <memory-context>…</memory-context> block onto EVERY user
+#: turn, so a long thread carries one per turn and they dominate the byte count
+#: (tens of KB each). Historical copies carry no information the newest one does
+#: not, so they are stripped from all but the newest user message.
+_MEMORY_CONTEXT_RE = re.compile(
+    r"<memory-context\b[^>]*>.*?</memory-context\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+MEMORY_CONTEXT_OMITTED = "[earlier memory context omitted]"
 
 #: Environment keys that would redirect agy away from Google. Refused, not
 #: silently ignored: an operator who set one is trying to do the banned thing.
@@ -453,29 +491,181 @@ class AgyAcpClient:
         )
 
 
+def strip_memory_context(text: str) -> str:
+    """Drop historical ``<memory-context>…</memory-context>`` blocks from a message.
+
+    ONLY complete pairs are removed. An unclosed opening tag means the block
+    itself arrived truncated, and eating everything after it would delete real
+    content — so the text is returned untouched in that case.
+    """
+    if not text or "<memory-context" not in text.lower():
+        return text
+    stripped = _MEMORY_CONTEXT_RE.sub(MEMORY_CONTEXT_OMITTED, text)
+    # A leftover opening tag means the pair was never closed: do not touch it.
+    if stripped.lower().count("<memory-context") != stripped.lower().count(
+        "</memory-context"
+    ):
+        return text
+    return stripped
+
+
+def _message_text(msg: dict) -> str:
+    content = msg.get("content")
+    if isinstance(content, list):
+        return "".join(
+            p.get("text", "") for p in content if isinstance(p, dict)
+        )
+    return str(content or "")
+
+
+def _render_message(msg: dict) -> str:
+    role = (msg.get("role") or "user").strip().lower()
+    text = _message_text(msg)
+    if role == "assistant":
+        return f"Assistant: {text}"
+    if role == "tool":
+        return f"Tool result: {text}"
+    return text
+
+
+def _decode_utf8_lenient(raw: bytes) -> str:
+    """Decode a byte slice without splitting a multi-byte character.
+
+    A cut inside a UTF-8 sequence yields U+FFFD, which is harmless but noisy;
+    dropping the trailing partial sequence is tidier and costs at most 3 bytes.
+    """
+    for back in range(0, 4):
+        try:
+            return raw[: len(raw) - back].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def fit_prompt(
+    system_text: str,
+    body_messages: list[dict],
+    limit: int = AGY_PROMPT_BYTE_LIMIT,
+    margin: int = PROMPT_BYTE_MARGIN,
+) -> tuple[str, dict]:
+    """Assemble the ACP prompt under agy's byte ceiling, tail-first.
+
+    agy truncates the TAIL of an oversized prompt, which destroys the newest
+    user message and the newest tool result — the only parts the model can act
+    on. So the budget is spent from the END: the system prompt is kept whole,
+    the newest messages are kept whole, and the OLDEST middle messages are
+    dropped (replaced by a marker) until the prompt fits.
+
+    Returns ``(prompt, stats)``; ``stats`` is reported in ``lcp_agy`` so a
+    trimmed prompt is visible instead of being mistaken for a whole one.
+
+    Raises nothing: a prompt that cannot fit even with every middle message
+    dropped is returned anyway (with both ends intact) and the caller decides,
+    because a system prompt plus one enormous tool result is still better
+    truncated-and-labelled than silently eaten.
+    """
+    budget = max(2_000, limit - margin)
+    stats = {
+        "prompt_byte_limit": limit,
+        "messages_total": len(body_messages),
+        "messages_dropped": 0,
+        "memory_context_stripped": 0,
+        "tail_truncated": False,
+    }
+
+    # 1. Historical memory-context blocks are dead weight: keep only the newest.
+    cleaned: list[str] = []
+    newest_user_idx = -1
+    for i, msg in enumerate(body_messages):
+        if (msg.get("role") or "").strip().lower() == "user":
+            newest_user_idx = i
+    for i, msg in enumerate(body_messages):
+        text = _message_text(msg)
+        if i != newest_user_idx:
+            after = strip_memory_context(text)
+            if after != text:
+                stats["memory_context_stripped"] += 1
+                msg = {**msg, "content": after}
+        cleaned.append(_render_message(msg))
+
+    head = f"{system_text}\n\n" if system_text else ""
+
+    def assemble(keep: list[Optional[str]]) -> str:
+        parts = [p for p in ([head.rstrip("\n")] + keep) if p]
+        return "\n\n".join(parts)
+
+    rendered: list[Optional[str]] = list(cleaned)
+
+    # 2. Drop the OLDEST middle messages first, always keeping the last message.
+    if len(rendered) > 1:
+        keep_last = rendered[-1]
+        while True:
+            prompt = assemble([p for p in rendered if p is not None])
+            if len(prompt.encode("utf-8")) <= budget:
+                break
+            middle = [
+                i
+                for i in range(len(rendered) - 1)
+                if rendered[i] is not None
+            ]
+            if not middle:
+                break
+            rendered[middle[0]] = None
+            stats["messages_dropped"] += 1
+        # keep_last is already the last element; nothing to re-attach.
+        assert rendered[-1] is keep_last
+
+    prompt = assemble([p for p in rendered if p is not None])
+
+    # 3. Even with the middle gone it may not fit: trim the system prompt, and
+    #    if it still does not, cut the tail of the final message — the only case
+    #    where a cut is the least-bad option, and it is labelled when it happens.
+    encoded = prompt.encode("utf-8")
+    if len(encoded) > budget:
+        keep_tail = rendered[-1] or ""
+        tail_bytes = keep_tail.encode("utf-8")
+        avail = budget - len(head.encode("utf-8")) - 4  # separator + ellipsis
+        if avail > 0 and len(tail_bytes) > avail:
+            rendered[-1] = (
+                "…[earlier part of this message omitted]\n\n"
+                + _decode_utf8_lenient(tail_bytes[-avail:])
+            )
+            stats["tail_truncated"] = True
+            prompt = assemble([p for p in rendered if p is not None])
+        encoded = prompt.encode("utf-8")
+        if len(encoded) > budget and not stats["tail_truncated"]:
+            # The system prompt alone is oversized; clip it, keeping its START
+            # (a system prompt's opening carries the operating rules).
+            room = max(0, budget - len((rendered[-1] or "").encode("utf-8")) - 4)
+            if room:
+                head = _decode_utf8_lenient(head.encode("utf-8")[:room])
+                head = f"{head.rstrip()}\n\n"
+                stats["tail_truncated"] = True
+                prompt = assemble([p for p in rendered if p is not None])
+
+    stats["prompt_bytes"] = len(prompt.encode("utf-8"))
+    return prompt, stats
+
+
 def flatten_messages(messages: Iterable[dict]) -> tuple[str, str]:
     """Split OpenAI chat messages into (system_text, prompt_text) for ACP.
 
     ACP takes one prompt string; system content is kept separate so the caller
     can decide whether to prepend it or pass it as session context.
+
+    NOTE: this returns the WHOLE conversation with no size handling. Callers
+    that send the result to agy must go through ``fit_prompt`` — agy silently
+    truncates the tail of anything over ``AGY_PROMPT_BYTE_LIMIT`` bytes.
     """
     system_parts: list[str] = []
     body: list[str] = []
     for msg in messages or []:
         role = (msg.get("role") or "user").strip().lower()
-        content = msg.get("content")
-        if isinstance(content, list):
-            text = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-        else:
-            text = str(content or "")
+        text = _message_text(msg)
         if role == "system":
             system_parts.append(text)
-        elif role == "assistant":
-            body.append(f"Assistant: {text}")
-        elif role == "tool":
-            body.append(f"Tool result: {text}")
         else:
-            body.append(text)
+            body.append(_render_message(msg))
     return "\n\n".join(p for p in system_parts if p), "\n\n".join(p for p in body if p)
 
 
@@ -732,9 +922,9 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
             f"then sign in once inside the container."
         )
 
-    system_text, prompt_text = flatten_messages(body.get("messages") or [])
-    full_prompt = "\n\n".join(p for p in (system_text, prompt_text) if p)
-    if not full_prompt.strip():
+    messages = body.get("messages") or []
+    system_text, prompt_text = flatten_messages(messages)
+    if not (system_text or prompt_text).strip():
         raise ProviderBadRequestError(
             f"Provider {provider_name}: the request carries no text content "
             f"the ACP wire can send (image-only prompts are not supported here)."
@@ -759,9 +949,48 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
     # tools — the operator's escape hatch to a pure text backend.
     tools_disabled = bool(provider_cfg.get("tools_disabled", False))
     if tools_disabled or not tool_names:
-        full_prompt = f"{NO_TOOLS_PREAMBLE}\n\n{full_prompt}"
+        preamble = NO_TOOLS_PREAMBLE
     else:
-        full_prompt = f"{tool_relay_preamble(tool_names)}\n\n{full_prompt}"
+        preamble = tool_relay_preamble(tool_names)
+
+    # ── the size gate ─────────────────────────────────────────────────────
+    # agy truncates the TAIL of any prompt over ``AGY_PROMPT_BYTE_LIMIT`` bytes,
+    # silently, inside the vendor binary (measured 191,587 bytes on 1.5.21). The
+    # tail is precisely the newest user message and the newest tool result, so
+    # an unbudgeted prompt produces a model that answers a question it can no
+    # longer see — and, on a tool turn, re-issues the same call forever because
+    # the result never arrives. ``fit_prompt`` spends the budget from the END:
+    # the preamble and system text are kept, the newest messages are kept, and
+    # the OLDEST middle messages are dropped.
+    byte_limit = int(provider_cfg.get("prompt_byte_limit") or AGY_PROMPT_BYTE_LIMIT)
+    non_system = [
+        m for m in messages
+        if (m.get("role") or "").strip().lower() != "system"
+    ]
+    full_prompt, prompt_stats = fit_prompt(
+        f"{preamble}\n\n{system_text}".strip(), non_system, limit=byte_limit
+    )
+    if prompt_stats["tail_truncated"]:
+        # Even with every middle message dropped the newest turn does not fit.
+        # Sending it would hand the model a half-sentence and call the result a
+        # success. Fail over inside LCP instead — ``try_chain`` treats a
+        # ProviderBadRequestError as "this provider cannot take this body" and
+        # moves to the next step without charging it a health failure.
+        raise ProviderBadRequestError(
+            f"Provider {provider_name}: the conversation does not fit agy's "
+            f"{byte_limit}-byte ACP prompt limit even after dropping "
+            f"{prompt_stats['messages_dropped']} older messages "
+            f"(prompt is {prompt_stats['prompt_bytes']} bytes). Refusing to "
+            f"send a prompt whose newest turn agy would truncate."
+        )
+    if prompt_stats["messages_dropped"] or prompt_stats["memory_context_stripped"]:
+        logger.info("agy_prompt_trimmed", extra={
+            "provider": provider_name,
+            "prompt_bytes": prompt_stats["prompt_bytes"],
+            "messages_total": prompt_stats["messages_total"],
+            "messages_dropped": prompt_stats["messages_dropped"],
+            "memory_context_stripped": prompt_stats["memory_context_stripped"],
+        })
 
     wire_model = body.get("model") or provider_cfg.get("model") or ""
     if provider_identity and provider_cfg.get("identity_scoped", True):
@@ -826,6 +1055,13 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
     detail["model_requested"] = wire_model
     detail["model_param_accepted"] = model_param_accepted
     detail["interactive_only"] = bool(interactive_only)
+    # What the prompt ACTUALLY contained after budgeting. A trimmed prompt is a
+    # fact the operator must be able to see: the model answered with less
+    # context than the caller sent, and that is not the same as a fault.
+    detail["prompt_bytes"] = prompt_stats["prompt_bytes"]
+    detail["prompt_byte_limit"] = prompt_stats["prompt_byte_limit"]
+    detail["messages_dropped"] = prompt_stats["messages_dropped"]
+    detail["memory_context_stripped"] = prompt_stats["memory_context_stripped"]
 
     # Translate the tool calls agy asked for into tools THIS caller offered.
     relayed, unmatched = _relay_tool_calls(turn.requested_tool_calls, caller_tools)
