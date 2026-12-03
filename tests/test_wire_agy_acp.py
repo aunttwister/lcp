@@ -14,6 +14,7 @@ from src.api.wire_agy_acp import (
     AgyAcpClient,
     AcpError,
     NotInteractiveError,
+    NO_TOOLS_PREAMBLE,
     assert_interactive,
     estimate_tokens,
     flatten_messages,
@@ -381,3 +382,111 @@ def test_forward_request_dispatches_the_agy_wire(tmp_path):
     resp, status = forward_request(_provider_cfg(binary), dict(_BODY), config=None)
     assert status == 200
     assert resp["choices"][0]["message"]["content"] == "ok"
+
+
+# ── Regression: the empty-turn failure mode (measured live 2026-12-03) ────────
+#
+# agy is an AGENT and ships its own shell/file tools. This wire denies every
+# permission request, so a prompt that reads like "go check X on the host" makes
+# the model emit a tool_call instead of prose; the turn then completes with
+# stopReason=end_turn and ZERO agent_message_chunk frames. The wire used to
+# return that as a 200 with content="" — the caller retried three times, then
+# left LCP for a direct provider, which is why 40 of 41 gemini-sub turns on
+# 2026-12-03 produced no visible reply.
+
+#: Says nothing in prose, only asks for a tool. Reproduces the real failure.
+_TOOL_ONLY_SERVER = textwrap.dedent(
+    '''
+    import json, sys
+
+    def send(obj):
+        sys.stdout.write(json.dumps(obj) + "\\n")
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method, mid = msg.get("method"), msg.get("id")
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+        elif method == "session/new":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-1"}})
+        elif method == "session/prompt":
+            send({"jsonrpc": "2.0", "method": "session/update",
+                  "params": {"update": {"sessionUpdate": "tool_call",
+                                        "title": "run_command"}}})
+            send({"jsonrpc": "2.0", "id": mid,
+                  "result": {"stopReason": "end_turn"}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "nope"}})
+    '''
+)
+
+
+def test_empty_turn_raises_instead_of_returning_blank_content(tmp_path):
+    """A turn with no prose is a provider failure, not a 200 with content=""."""
+    from src.api.exceptions import ProviderInternalError
+
+    binary = _fake_agy(tmp_path, _TOOL_ONLY_SERVER)
+    with pytest.raises(ProviderInternalError) as exc:
+        forward_agy_acp(_provider_cfg(binary), dict(_BODY), read_timeout=10.0)
+    message = str(exc.value)
+    # The message must say what happened and what to do — it is what the
+    # operator sees in the chain log when this provider is skipped.
+    assert "empty turn" in message
+    assert "tool_calls=1" in message
+
+
+_ECHO_PROMPT_SERVER = textwrap.dedent(
+    '''
+    import json, sys
+
+    def send(obj):
+        sys.stdout.write(json.dumps(obj) + "\\n")
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method, mid = msg.get("method"), msg.get("id")
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+        elif method == "session/new":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-1"}})
+        elif method == "session/prompt":
+            text = msg["params"]["prompt"][0]["text"]
+            send({"jsonrpc": "2.0", "method": "session/update",
+                  "params": {"update": {"sessionUpdate": "agent_message_chunk",
+                                        "content": {"type": "text", "text": text}}}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "nope"}})
+    '''
+)
+
+
+def test_tools_are_disabled_in_the_prompt_by_default(tmp_path):
+    """The model is told it has no tools, because the wire will deny them all."""
+    binary = _fake_agy(tmp_path, _ECHO_PROMPT_SERVER)
+    resp, status = forward_agy_acp(_provider_cfg(binary), dict(_BODY),
+                                   read_timeout=10.0)
+    assert status == 200
+    sent = resp["choices"][0]["message"]["content"]
+    assert sent.startswith(NO_TOOLS_PREAMBLE)
+    # the caller's own prompt still survives, after the preamble
+    assert "hello" in sent
+
+
+def test_tools_disabled_false_restores_the_raw_prompt(tmp_path):
+    """The escape hatch: an operator who wants agy's tools sees the prompt verbatim."""
+    binary = _fake_agy(tmp_path, _ECHO_PROMPT_SERVER)
+    cfg = _provider_cfg(binary, tools_disabled=False)
+    resp, status = forward_agy_acp(cfg, dict(_BODY), read_timeout=10.0)
+    assert status == 200
+    sent = resp["choices"][0]["message"]["content"]
+    assert NO_TOOLS_PREAMBLE not in sent
+    assert sent.startswith("be terse")

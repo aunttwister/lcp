@@ -54,6 +54,29 @@ FORBIDDEN_ENV = (
 
 INTERACTIVE_HEADER = "x-lcp-interactive"
 
+#: Prepended to every ACP prompt. agy is an AGENT: it ships its own native
+#: shell/file tools and always offers them to the model. This wire denies every
+#: ``session/request_permission`` (see ``AgyAcpClient._dispatch``), so those
+#: tools can never run — but the model does not know that and will happily
+#: answer "check the disk" by requesting a command instead of writing prose.
+#: The turn then ends with ``stopReason: end_turn`` and ZERO message chunks, and
+#: the caller receives a 200 carrying an empty ``content``. Measured live
+#: 2026-12-03: 40 of 41 gemini-sub turns were empty for exactly this reason.
+#:
+#: So the prompt states the fact the code already enforces. This is not a policy
+#: change — it removes a lie the model was acting on. Operators who genuinely
+#: want agy's tools (which this wire does not wire up) can set
+#: ``tools_disabled: false`` on the provider row.
+NO_TOOLS_PREAMBLE = (
+    "You are a plain text-completion backend in this session. You have NO "
+    "tools available and no permission to run commands, read files or edit "
+    "anything. Do not attempt to call a tool and do not describe tool calls "
+    "you are about to make. Answer entirely in prose, from the information "
+    "already present in the conversation and your own knowledge. If you "
+    "genuinely cannot answer without running something, say so in prose."
+)
+
+
 
 class AcpError(RuntimeError):
     """Protocol or transport failure talking to agy."""
@@ -455,6 +478,13 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
             f"the ACP wire can send (image-only prompts are not supported here)."
         )
 
+    # Tell the model the truth about its tools. Without this, any agent-shaped
+    # system prompt makes agy request a tool, which this wire denies, and the
+    # turn returns an empty success (see NO_TOOLS_PREAMBLE).
+    tools_disabled = bool(provider_cfg.get("tools_disabled", True))
+    if tools_disabled:
+        full_prompt = f"{NO_TOOLS_PREAMBLE}\n\n{full_prompt}"
+
     wire_model = body.get("model") or provider_cfg.get("model") or ""
     if provider_identity and provider_cfg.get("identity_scoped", True):
         from .tools import agy_identity
@@ -518,6 +548,21 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
     detail["model_requested"] = wire_model
     detail["model_param_accepted"] = model_param_accepted
     detail["interactive_only"] = bool(interactive_only)
+
+    # An empty turn is a FAILURE, not a success. This wire cannot execute agy's
+    # tools (every permission request is denied), so a turn that produced no
+    # prose produced nothing at all. Returning it as a 200 with an empty
+    # ``content`` made the caller retry three times and then leave LCP entirely
+    # for a direct provider — the fallback the operator sees in Slack, and the
+    # one that never reaches this database. Raising here means the chain fails
+    # over inside LCP instead, where it is counted, logged and visible.
+    if not (turn.text or "").strip():
+        raise ProviderInternalError(
+            f"Provider {provider_name}: agy returned an empty turn "
+            f"(stop={turn.stop_reason!r}, tool_calls={turn.tool_calls}). "
+            f"The model requested a tool this wire cannot run; "
+            f"{'tools_disabled is on and it still did so' if tools_disabled else 'set tools_disabled: true on the provider'}."
+        )
     resp = {
         "id": resp_id,
         "object": "chat.completion",
