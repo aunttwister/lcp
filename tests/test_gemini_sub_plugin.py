@@ -122,10 +122,16 @@ def _create_engine_and_table():
 
 
 def _insert_request(engine, **kwargs):
-    """Insert a row into the ``requests`` table (provider defaults to gemini-sub)."""
+    """Insert a row into the ``requests`` table (provider defaults to gemini-sub).
+
+    The default timestamp is RELATIVE to now, not a pinned calendar date: the
+    ``daily``/``weekly``/``monthly`` windows are computed against the current
+    clock, so a literal date makes every window assertion pass only during the
+    month it was written and fail forever after.
+    """
     from src.api.models import Request, get_session
     defaults = {
-        "timestamp": "2026-12-01T12:00:00",
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
         "profile": "l2",
         "model": "gemini-4-neon",
         "provider": "gemini-sub",
