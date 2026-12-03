@@ -77,6 +77,37 @@ NO_TOOLS_PREAMBLE = (
 )
 
 
+def tool_relay_preamble(tool_names: Iterable[str]) -> str:
+    """The prompt for a turn whose caller offered tools.
+
+    agy cannot be handed the caller's tool schemas over ACP — ``session/prompt``
+    takes one string — so it can only ask for tools it already knows: its own
+    native ones (``run_command``, ``read_file``, …). Measured 2026-12-03: telling
+    it "you cannot run commands, request one of these names instead" made it
+    write the request as PROSE ("Please run the terminal tool…") with no
+    ``tool_call`` frame at all, which is useless to a caller that executes tool
+    calls. Letting it use its own tools produces a real ``tool_call``, and
+    ``_relay_tool_calls`` maps that onto the caller's equivalent tool.
+
+    So this preamble explicitly permits the native tools and states the one
+    thing that is not true: the call is executed by the host, not by agy.
+    """
+    names = ", ".join(sorted({str(n) for n in tool_names if str(n).strip()}))
+    return (
+        "You are the reasoning backend for a host agent. You still have your "
+        "usual tools and you should use them normally whenever you need "
+        "information or need to act — request the tool with its arguments and "
+        "then stop and wait for the result.\n\n"
+        "The difference from a normal session: the host agent executes the call "
+        "on its own machine and returns the result to you in the next turn, "
+        "using these tools where they correspond: "
+        f"{names}.\n\n"
+        "Do not write a description of a call instead of making it, and never "
+        "claim to have run something whose result you have not received. If the "
+        "task needs no tool, answer directly in prose."
+    )
+
+
 
 class AcpError(RuntimeError):
     """Protocol or transport failure talking to agy."""
@@ -123,6 +154,11 @@ class TurnResult:
     stop_reason: str
     updates: int = 0
     tool_calls: int = 0
+    #: The tool calls agy actually requested, in OpenAI ``tool_calls`` shape.
+    #: agy is an agent and emits these on ANY tool-shaped prompt; LCP denies the
+    #: permission (it must not run vendor tools on this host), so the caller is
+    #: the only party that can execute them. Counted in ``tool_calls`` above.
+    requested_tool_calls: list = field(default_factory=list)
     duration_seconds: float = 0.0
     input_chars: int = 0
     output_chars: int = 0
@@ -273,7 +309,13 @@ class AgyAcpClient:
             if text and self.on_text:
                 self.on_text(text)
         elif kind in ("tool_call", "tool_call_update"):
-            self._tool_calls = getattr(self, "_tool_calls", 0) + 1
+            # agy asked to run one of ITS OWN tools (run_command, read_file, …).
+            # The permission is denied, so nothing runs here — but the REQUEST is
+            # the whole point on an agent turn: capture it so the caller can
+            # execute the same operation itself and feed the result back. Losing
+            # it left the caller with an empty 200 (40/41 turns on 2026-12-03)
+            # because agy had nothing to say once its tool was cancelled.
+            self._capture_tool_call(update)
 
     def _send(self, payload: dict) -> None:
         proc = self._proc
@@ -281,6 +323,49 @@ class AgyAcpClient:
             raise AcpError("agy acp process is not running")
         proc.stdin.write(json.dumps(payload) + "\n")
         proc.stdin.flush()
+
+    def _capture_tool_call(self, update: dict) -> None:
+        """Record one requested tool call, in OpenAI ``tool_calls`` shape.
+
+        Deduplicated by ``toolCallId``: ACP emits ``tool_call`` and then several
+        ``tool_call_update`` frames for the SAME call, so counting frames inflates
+        the number (4 frames for one command, measured 2026-12-03) and the caller
+        would execute the operation repeatedly.
+
+        The last frame for an id wins, because that is the most complete one:
+        arg streams arrive incrementally (``rawInput`` fills in over updates).
+        Names are used verbatim and the arguments are JSON-encoded, matching the
+        OpenAI contract ``{"name", "arguments"}`` the callers already parse.
+        """
+        call_id = str(update.get("toolCallId") or "").strip()
+        name = str(update.get("name") or update.get("title") or "").strip()
+        if not name:
+            return
+        if not call_id:
+            # A frame with no id cannot be keyed for dedupe, but dropping it
+            # would lose a call the model really asked for (and the caller
+            # would see an empty turn). Synthesise a stable id from the
+            # position instead, so this call is still relayed exactly once.
+            call_id = f"agy_call_{len(getattr(self, '_requested_tool_calls', None) or {})}"
+        args = update.get("args")
+        if args is None:
+            args = update.get("rawInput")
+        if args is None:
+            args = {}
+        try:
+            arguments = json.dumps(args) if not isinstance(args, str) else args
+        except (TypeError, ValueError):
+            arguments = json.dumps({"_unserialisable": str(args)[:400]})
+        requested = getattr(self, "_requested_tool_calls", None)
+        if requested is None:
+            requested = self._requested_tool_calls = {}
+        requested[call_id] = {"id": call_id, "name": name, "arguments": arguments,
+                              "kind": update.get("kind") or ""}
+        self._tool_calls = len(requested)
+
+    def requested_tool_calls(self) -> list[dict]:
+        """Captured tool calls in the order first seen, OpenAI ``tool_calls``-ish."""
+        return list((getattr(self, "_requested_tool_calls", None) or {}).values())
 
     def request(self, method: str, params: dict, timeout: Optional[float] = None) -> dict:
         with self._lock:
@@ -331,6 +416,11 @@ class AgyAcpClient:
         started = time.monotonic()
         chunks: list[str] = []
         caller_cb = self.on_text
+        # Per-turn reset. The client lives for the whole session in some callers,
+        # so a stale list here would replay the PREVIOUS turn's tool calls and the
+        # caller would execute an operation the model no longer wants.
+        self._requested_tool_calls = {}
+        self._tool_calls = 0
 
         def collect(piece: str) -> None:
             chunks.append(piece)
@@ -352,7 +442,8 @@ class AgyAcpClient:
             text=body,
             stop_reason=result.get("stopReason") or result.get("stop_reason") or "end_turn",
             raw_stop=str(result.get("stopReason") or ""),
-            tool_calls=getattr(self, "_tool_calls", 0),
+            tool_calls=len(self._requested_tool_calls),
+            requested_tool_calls=self.requested_tool_calls(),
             duration_seconds=elapsed,
             input_chars=len(text),
             output_chars=len(body),
@@ -413,6 +504,177 @@ def _agy_response_envelope(provider_cfg: dict, model: str) -> tuple[str, str]:
 
     turn_model = model or provider_cfg.get("model") or "agy-default"
     return f"chatcmpl-agy-{int(_time.time())}-{os.getpid()}", turn_model
+
+
+#: agy's native tool name → the capability it represents. agy is an agent with
+#: its OWN tools (``run_command``, ``read_file``, …); the caller has its own,
+#: differently named tools (``terminal``, ``view_file``, …). Forwarding agy's
+#: names verbatim would hand the caller a tool it cannot execute — a failure
+#: dressed up as a success — so names are mapped to a capability first and then
+#: to the caller's tool that provides it, with the arguments rebuilt from the
+#: caller's own parameter schema.
+_AGY_TOOL_CAPABILITY = {
+    "run_command": "execute",
+    "manage_task": "processes",
+    "read_file": "read_file",
+    "write_file": "write_file",
+    "edit_file": "edit_file",
+    "search_web": "web_search",
+    "ask_question": "ask_user",
+    "update_steps": "plan",
+    "invoke_subagent": "subagent",
+    "send_message": "message",
+}
+
+#: Capability → names callers commonly give the tool that provides it, most
+#: specific first. Used only to RANK a match; the caller's schema always decides
+#: the final name and argument shape.
+_CAPABILITY_TOOL_HINTS = {
+    "execute": ("run_command", "terminal", "shell", "bash", "exec", "execute", "run"),
+    "read_file": ("read_file", "read", "view_file", "cat", "open_file"),
+    "write_file": ("write_file", "create_file", "write", "save_file"),
+    "edit_file": ("edit_file", "patch", "str_replace", "apply_patch", "edit"),
+    "web_search": ("web_search", "search_web", "search", "browse"),
+    "processes": ("manage_task", "process", "processes"),
+    "ask_user": ("ask_user", "clarify", "question"),
+    "plan": ("update_steps", "todo", "plan"),
+    "message": ("send_message", "message"),
+    "subagent": ("invoke_subagent", "delegate", "subagent", "task"),
+}
+
+#: agy argument key → semantic slot. agy's own keys are CamelCase and carry
+#: agent-only noise (``WaitMsBeforeAsync``, ``toolSummary``); the caller's
+#: schema wants its own names, so arguments are re-keyed by meaning and then
+#: filtered through that schema.
+_AGY_ARG_SLOTS = {
+    "commandline": "command", "command": "command", "cmd": "command",
+    "script": "command", "shell_command": "command",
+    "path": "path", "file_path": "path", "filepath": "path",
+    "absolute_path": "path", "abspath": "path", "target_file": "path",
+    "content": "content", "text": "content", "data": "content",
+    "file_text": "content", "new_content": "content",
+    "old_string": "old_string", "old_text": "old_string",
+    "target": "old_string", "search": "old_string", "find": "old_string",
+    "new_string": "new_string", "new_text": "new_string",
+    "replacement": "new_string", "replace": "new_string",
+    "query": "query", "q": "query", "search_query": "query",
+    "url": "url",
+}
+
+
+def _caller_tool_specs(tools: Iterable[dict] | None) -> list[dict]:
+    """Normalise the caller's tool list to ``[{name, description, parameters}]``.
+
+    Accepts both OpenAI shapes — ``{"type": "function", "function": {...}}`` and
+    the legacy flat ``{"name", "parameters"}`` — because a caller that sends the
+    legacy shape otherwise looks like it offered no tools at all.
+    """
+    specs: list[dict] = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        params = fn.get("parameters")
+        specs.append({
+            "name": name,
+            "description": str(fn.get("description") or ""),
+            "parameters": params if isinstance(params, dict) else {},
+        })
+    return specs
+
+
+def _match_caller_tool(agy_name: str, specs: list[dict]) -> dict | None:
+    """The caller tool that provides ``agy_name``'s capability, or ``None``."""
+    if not specs:
+        return None
+    lowered = agy_name.strip().lower()
+    for spec in specs:  # exact name first: the caller may well use agy's name
+        if spec["name"].lower() == lowered:
+            return spec
+    capability = _AGY_TOOL_CAPABILITY.get(lowered)
+    if not capability:
+        return None
+    hints = _CAPABILITY_TOOL_HINTS.get(capability, ())
+    for hint in hints:
+        for spec in specs:
+            if spec["name"].lower() == hint:
+                return spec
+    for hint in hints:  # substring, last resort
+        for spec in specs:
+            if hint in spec["name"].lower():
+                return spec
+    return None
+
+
+def _agy_slots(arguments) -> dict:
+    """Re-key agy's arguments onto semantic slots (dropping agent-only noise)."""
+    try:
+        raw = json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    slots: dict = {}
+    for key, value in raw.items():
+        slot = _AGY_ARG_SLOTS.get(str(key).strip().lower())
+        if slot and slot not in slots:
+            slots[slot] = value
+    return slots
+
+
+def _adapt_arguments(slots: dict, spec: dict) -> str:
+    """Build the argument JSON the caller's OWN schema expects.
+
+    Property names come from that schema; values come from the semantic slots.
+    A slot the schema does not name is dropped rather than smuggled through, so
+    a caller never receives a parameter it did not declare.
+    """
+    parameters = spec.get("parameters")
+    properties = parameters.get("properties") if isinstance(parameters, dict) else None
+    if not isinstance(properties, dict) or not properties:
+        # No schema to adapt to — pass the semantic slots through unchanged.
+        return json.dumps(slots)
+    out: dict = {}
+    for prop in properties:
+        low = str(prop).strip().lower()
+        if low in slots:
+            out[prop] = slots[low]
+            continue
+        for key, value in slots.items():
+            if key == low or key in low or low in key:
+                out[prop] = value
+                break
+    if not out:
+        out = dict(slots)
+    return json.dumps(out)
+
+
+def _relay_tool_calls(requested: Iterable[dict], specs: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Translate agy's requested tool calls into the caller's ``tool_calls``.
+
+    Returns ``(relayed, unmatched)``. ``unmatched`` holds the calls the caller
+    has no tool for — those must NOT be invented, because handing a caller a
+    tool it never offered is a silent failure the harness cannot recover from.
+    """
+    relayed: list[dict] = []
+    unmatched: list[dict] = []
+    for call in requested or []:
+        spec = _match_caller_tool(str(call.get("name") or ""), specs)
+        if spec is None:
+            unmatched.append(call)
+            continue
+        relayed.append({
+            "id": call.get("id") or f"call_{len(relayed)}",
+            "type": "function",
+            "function": {
+                "name": spec["name"],
+                "arguments": _adapt_arguments(_agy_slots(call.get("arguments")), spec),
+            },
+        })
+    return relayed, unmatched
 
 
 def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
@@ -478,12 +740,28 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
             f"the ACP wire can send (image-only prompts are not supported here)."
         )
 
-    # Tell the model the truth about its tools. Without this, any agent-shaped
-    # system prompt makes agy request a tool, which this wire denies, and the
-    # turn returns an empty success (see NO_TOOLS_PREAMBLE).
-    tools_disabled = bool(provider_cfg.get("tools_disabled", True))
-    if tools_disabled:
+    # The caller's tool schemas. agy cannot SEE these (ACP takes one prompt
+    # string and agy runs its own tool loop), so they are used to translate the
+    # tool calls agy asks for back into tools THIS caller can execute.
+    caller_tools = _caller_tool_specs(body.get("tools") or body.get("functions"))
+    tool_names = [spec["name"] for spec in caller_tools]
+
+    # Tell the model the truth about its tools. There are only two truths, and
+    # picking the wrong one is what produced the empty turns:
+    #
+    #   * the caller offered tools → agy cannot run them itself (its native
+    #     tools are denied), but the CALLER can. So it is told to ask for one of
+    #     those tools and stop; the request is relayed and executed host-side.
+    #   * the caller offered none  → it has nothing to ask for, so it answers in
+    #     prose (the original fix for prompt-triggered tool loops).
+    #
+    # ``tools_disabled: true`` forces the prose mode even when the caller offers
+    # tools — the operator's escape hatch to a pure text backend.
+    tools_disabled = bool(provider_cfg.get("tools_disabled", False))
+    if tools_disabled or not tool_names:
         full_prompt = f"{NO_TOOLS_PREAMBLE}\n\n{full_prompt}"
+    else:
+        full_prompt = f"{tool_relay_preamble(tool_names)}\n\n{full_prompt}"
 
     wire_model = body.get("model") or provider_cfg.get("model") or ""
     if provider_identity and provider_cfg.get("identity_scoped", True):
@@ -549,20 +827,52 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
     detail["model_param_accepted"] = model_param_accepted
     detail["interactive_only"] = bool(interactive_only)
 
-    # An empty turn is a FAILURE, not a success. This wire cannot execute agy's
-    # tools (every permission request is denied), so a turn that produced no
-    # prose produced nothing at all. Returning it as a 200 with an empty
-    # ``content`` made the caller retry three times and then leave LCP entirely
-    # for a direct provider — the fallback the operator sees in Slack, and the
-    # one that never reaches this database. Raising here means the chain fails
-    # over inside LCP instead, where it is counted, logged and visible.
-    if not (turn.text or "").strip():
+    # Translate the tool calls agy asked for into tools THIS caller offered.
+    relayed, unmatched = _relay_tool_calls(turn.requested_tool_calls, caller_tools)
+    detail["tool_calls_requested"] = len(turn.requested_tool_calls or [])
+    detail["tool_calls_relayed"] = [c["function"]["name"] for c in relayed]
+    if unmatched:
+        # Not fatal on its own: the caller may still get prose. But it is
+        # recorded, because a silently dropped request is why the turn looks
+        # empty when it was really "I need a tool you do not have".
+        detail["tool_calls_unmatched"] = [c.get("name") for c in unmatched]
+        logger.info("agy_tool_calls_unmatched", extra={
+            "provider": provider_name,
+            "requested": [c.get("name") for c in turn.requested_tool_calls or []],
+            "offered": tool_names,
+        })
+
+    if relayed:
+        # A tool-call turn legitimately carries no prose: the caller executes
+        # the call and sends the result back. ``finish_reason`` must say
+        # ``tool_calls`` or the caller treats the missing content as a failure.
+        finish = "tool_calls"
+        message = {
+            "role": "assistant",
+            "content": turn.text or None,
+            "tool_calls": relayed,
+        }
+    elif not (turn.text or "").strip():
+        # An empty turn is a FAILURE, not a success. Nothing to say AND nothing
+        # to run means the turn produced nothing at all. Returning it as a 200
+        # with an empty ``content`` made the caller retry three times and then
+        # leave LCP entirely for a direct provider — the fallback the operator
+        # sees in Slack, and the one that never reaches this database. Raising
+        # here means the chain fails over inside LCP instead, where it is
+        # counted, logged and visible.
+        unmatched_hint = (
+            f" It requested {[c.get('name') for c in unmatched]}, which this "
+            f"caller does not offer (it offers {tool_names})."
+            if unmatched else ""
+        )
         raise ProviderInternalError(
             f"Provider {provider_name}: agy returned an empty turn "
             f"(stop={turn.stop_reason!r}, tool_calls={turn.tool_calls}). "
-            f"The model requested a tool this wire cannot run; "
-            f"{'tools_disabled is on and it still did so' if tools_disabled else 'set tools_disabled: true on the provider'}."
+            f"The model requested a tool that could not be relayed."
+            f"{unmatched_hint}"
         )
+    else:
+        message = {"role": "assistant", "content": turn.text}
     resp = {
         "id": resp_id,
         "object": "chat.completion",
@@ -570,7 +880,7 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
         "model": resp_model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": turn.text},
+            "message": message,
             "finish_reason": finish,
         }],
         # Estimated at the ACP boundary — Google exposes no subscription token
@@ -606,14 +916,34 @@ def forward_agy_acp(provider_cfg: dict, body: dict, headers: dict | None = None,
     finish = resp["choices"][0]["finish_reason"]
 
     def _frames():
-        chunk = {
-            "id": resp_id, "object": "chat.completion.chunk",
-            "created": int(_time.time()), "model": model,
-            "choices": [{"index": 0,
-                         "delta": {"role": "assistant", "content": turn.text},
-                         "finish_reason": None}],
-        }
-        yield f"data: {_json.dumps(chunk)}\n\n".encode("utf-8")
+        choice = resp["choices"][0]
+        message = choice["message"]
+        if message.get("tool_calls"):
+            # OpenAI streams tool calls as deltas with an index per call. A
+            # single concatenated content chunk (what this wire did before)
+            # loses them entirely, so a streaming caller sees an empty turn.
+            index = 0
+            for call in message["tool_calls"]:
+                tool_delta: dict = {"tool_calls": [{
+                    "index": index,
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {"name": call["function"]["name"],
+                                 "arguments": call["function"]["arguments"]},
+                }]}
+                if index == 0:
+                    tool_delta["role"] = "assistant"
+                yield f"data: {_json.dumps({'id': resp_id, 'object': 'chat.completion.chunk', 'created': int(_time.time()), 'model': model, 'choices': [{'index': 0, 'delta': tool_delta, 'finish_reason': None}]})}\n\n".encode("utf-8")
+                index += 1
+        else:
+            chunk = {
+                "id": resp_id, "object": "chat.completion.chunk",
+                "created": int(_time.time()), "model": model,
+                "choices": [{"index": 0,
+                             "delta": {"role": "assistant", "content": turn.text},
+                             "finish_reason": None}],
+            }
+            yield f"data: {_json.dumps(chunk)}\n\n".encode("utf-8")
         final = {
             "id": resp_id, "object": "chat.completion.chunk",
             "created": int(_time.time()), "model": model,

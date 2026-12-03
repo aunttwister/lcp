@@ -481,12 +481,183 @@ def test_tools_are_disabled_in_the_prompt_by_default(tmp_path):
     assert "hello" in sent
 
 
-def test_tools_disabled_false_restores_the_raw_prompt(tmp_path):
-    """The escape hatch: an operator who wants agy's tools sees the prompt verbatim."""
+def test_tools_disabled_false_skips_the_prose_preamble_for_a_toolless_caller(tmp_path):
+    """The prose preamble is about TOOLS, not about the provider flag.
+
+    A caller that offers no tools gets told so either way (it is simply true).
+    What ``tools_disabled: false`` unlocks is the relay mode for a caller that
+    DOES offer tools — covered by test_tool_turn_prompt_lists_the_callers_tools.
+    """
     binary = _fake_agy(tmp_path, _ECHO_PROMPT_SERVER)
     cfg = _provider_cfg(binary, tools_disabled=False)
-    resp, status = forward_agy_acp(cfg, dict(_BODY), read_timeout=10.0)
+    resp, status = forward_agy_acp(cfg, dict(_TOOLS_BODY), read_timeout=10.0)
     assert status == 200
     sent = resp["choices"][0]["message"]["content"]
     assert NO_TOOLS_PREAMBLE not in sent
-    assert sent.startswith("be terse")
+    assert sent.startswith("You are the reasoning backend for a host agent")
+
+
+# ── Tool relay: agy's native tool requests come back as the CALLER's tools ────
+#
+# agy is an agent with its own tools (run_command, read_file, …). ACP gives it
+# no way to see the caller's tool schemas, so the only way it can act for a
+# tool-using caller is to request a tool and have the CALLER execute it. Before
+# this relay existed the request was discarded, the permission was denied, and
+# the caller received HTTP 200 with content="" — 40 of 41 gemini-sub turns on
+# 2026-12-03, which made Hermes give up on LCP and fall back to DeepSeek
+# directly (bypassing the ledger and the transcript store).
+
+_RUN_COMMAND_SERVER = textwrap.dedent(
+    '''
+    import json, sys
+
+    def send(obj):
+        sys.stdout.write(json.dumps(obj) + "\\n")
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method, mid = msg.get("method"), msg.get("id")
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+        elif method == "session/new":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-1"}})
+        elif method == "session/prompt":
+            # The shape agy actually emits, captured live on 2026-12-03:
+            # one tool_call followed by tool_call_updates for the SAME id.
+            call = {"sessionUpdate": "tool_call", "toolCallId": "call-abc",
+                    "name": "run_command", "kind": "execute",
+                    "args": {"CommandLine": "date +%Y", "WaitMsBeforeAsync": 5000,
+                             "toolSummary": "Get current year"}}
+            send({"jsonrpc": "2.0", "method": "session/update",
+                  "params": {"update": call}})
+            for status in ("pending", "pending"):
+                upd = dict(call, sessionUpdate="tool_call_update", status=status)
+                send({"jsonrpc": "2.0", "method": "session/update",
+                      "params": {"update": upd}})
+            send({"jsonrpc": "2.0", "id": 900, "method": "session/request_permission",
+                  "params": {"sessionId": "sess-1", "toolCall": call}})
+            send({"jsonrpc": "2.0", "id": mid,
+                  "result": {"stopReason": "end_turn"}})
+        elif mid == 900:
+            pass  # the client's (cancelled) answer
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "nope"}})
+    '''
+)
+
+#: A caller that names the tool ``terminal``, not agy's ``run_command``.
+_TOOLS_BODY = {
+    "model": "gemini-4-neon",
+    "messages": [{"role": "user", "content": "what year is it? run date"}],
+    "tools": [{
+        "type": "function",
+        "function": {
+            "name": "terminal",
+            "description": "Run a shell command",
+            "parameters": {"type": "object",
+                           "properties": {"command": {"type": "string"}},
+                           "required": ["command"]},
+        },
+    }, {
+        "type": "function",
+        "function": {
+            "name": "view_file",
+            "description": "Read a file",
+            "parameters": {"type": "object",
+                           "properties": {"path": {"type": "string"}},
+                           "required": ["path"]},
+        },
+    }],
+}
+
+
+def test_tool_request_is_relayed_as_the_callers_tool(tmp_path):
+    """agy's run_command → the caller's terminal, with arguments re-keyed."""
+    binary = _fake_agy(tmp_path, _RUN_COMMAND_SERVER)
+    resp, status = forward_agy_acp(_provider_cfg(binary), dict(_TOOLS_BODY),
+                                   read_timeout=10.0)
+    assert status == 200
+    choice = resp["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    calls = choice["message"]["tool_calls"]
+    assert len(calls) == 1, calls
+    call = calls[0]
+    # The caller offered no tool called run_command: forwarding agy's name would
+    # hand back a tool that cannot be executed.
+    assert call["function"]["name"] == "terminal"
+    assert call["type"] == "function"
+    assert call["id"] == "call-abc"
+    args = json.loads(call["function"]["arguments"])
+    # The caller's own parameter name, not agy's CamelCase
+    assert args == {"command": "date +%Y"}, args
+    # And no agent-only noise leaked through
+    assert "WaitMsBeforeAsync" not in args
+    assert "toolSummary" not in args
+
+
+def test_relayed_tool_calls_are_deduplicated_by_id(tmp_path):
+    """tool_call + tool_call_update frames describe ONE call, not four."""
+    binary = _fake_agy(tmp_path, _RUN_COMMAND_SERVER)
+    resp, _ = forward_agy_acp(_provider_cfg(binary), dict(_TOOLS_BODY),
+                              read_timeout=10.0)
+    assert len(resp["choices"][0]["message"]["tool_calls"]) == 1
+    assert resp["lcp_agy"]["tool_calls_requested"] == 1
+
+
+def test_tool_turn_is_not_treated_as_an_empty_turn(tmp_path):
+    """content is empty on a tool turn — that must not raise."""
+    binary = _fake_agy(tmp_path, _RUN_COMMAND_SERVER)
+    resp, status = forward_agy_acp(_provider_cfg(binary), dict(_TOOLS_BODY),
+                                   read_timeout=10.0)
+    assert status == 200
+    assert resp["choices"][0]["message"]["content"] in (None, "")
+
+
+def test_unmatched_tool_is_reported_not_invented(tmp_path):
+    """A tool the caller never offered is never fabricated for it."""
+    from src.api.exceptions import ProviderInternalError
+
+    body = dict(_TOOLS_BODY)
+    # A caller offering only an unrelated tool: agy wants run_command, the
+    # caller has nothing that provides it.
+    body["tools"] = [{"type": "function", "function": {
+        "name": "send_email", "description": "Send an email",
+        "parameters": {"type": "object", "properties": {"to": {"type": "string"}}}}}]
+    binary = _fake_agy(tmp_path, _RUN_COMMAND_SERVER)
+    with pytest.raises(ProviderInternalError) as exc:
+        forward_agy_acp(_provider_cfg(binary), body, read_timeout=10.0)
+    assert "run_command" in str(exc.value)
+    assert "send_email" in str(exc.value)
+
+
+def test_tool_turn_prompt_lists_the_callers_tools(tmp_path):
+    """The model is told which tools exist, so it asks for one of them."""
+    from src.api.wire_agy_acp import tool_relay_preamble
+
+    binary = _fake_agy(tmp_path, _ECHO_PROMPT_SERVER)
+    resp, _ = forward_agy_acp(_provider_cfg(binary), dict(_TOOLS_BODY),
+                              read_timeout=10.0)
+    sent = resp["choices"][0]["message"]["content"]
+    assert sent.startswith(tool_relay_preamble(["terminal", "view_file"])[:60])
+    assert "terminal" in sent and "view_file" in sent
+    assert NO_TOOLS_PREAMBLE not in sent
+    assert "what year is it" in sent
+
+
+def test_streaming_carries_tool_calls_as_deltas(tmp_path):
+    """A streaming caller must receive the tool calls, not an empty chunk."""
+    binary = _fake_agy(tmp_path, _RUN_COMMAND_SERVER)
+    body = dict(_TOOLS_BODY, stream=True)
+    frames, status = forward_agy_acp(_provider_cfg(binary), body, read_timeout=10.0)
+    assert status == 200
+    chunks = [json.loads(f[len("data: "):]) for f in frames
+              if f.startswith(b"data: ") and b"[DONE]" not in f]
+    deltas = [c["choices"][0]["delta"] for c in chunks if c["choices"][0]["delta"]]
+    tool_deltas = [d for d in deltas if d.get("tool_calls")]
+    assert tool_deltas, chunks
+    assert tool_deltas[0]["tool_calls"][0]["function"]["name"] == "terminal"
+    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
