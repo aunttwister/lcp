@@ -878,6 +878,7 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
     from .exceptions import (
         ProviderAuthError,
         ProviderBadRequestError,
+        ProviderCreditsError,
         ProviderInternalError,
         ProviderTimeoutError,
     )
@@ -1038,6 +1039,47 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
             f"Provider {provider_name}: agy turn timed out after {read_timeout:.0f}s"
         ) from exc
     except AcpError as exc:
+        # A funding rejection from the relay is a credits failure, not a generic
+        # internal fault: the account is drained. Trip the breaker exactly like
+        # a drained HTTP provider (request_pipeline._is_credits_error →
+        # ProviderCreditsError), so the chain falls through to a funded step
+        # instead of treating a dead-account relay as a transient internal error.
+        exc_text = str(exc).lower()
+        _credits_markers = (
+            "insufficient balance", "balance is insufficient", "balance has insufficient",
+            "insufficient funds", "insufficient credits",
+            "out of credits", "no credits", "billing", "payment required",
+            "payment is required", "billing required", "billing is required",
+            "creditserror", "quota exceeded", "out of usage",
+            # Documented agy surface (issue #1684/#2116): a truly exhausted or
+            # quota-restricted account surfaces as RESOURCE_EXHAUSTED (code 429)
+            # "Resource has been exhausted (e.g. check quota)". On a healthy
+            # account a forbidden systemPrompt field can trigger the SAME 429,
+            # so this classifies it as credits — the chain falls through to a
+            # funded provider rather than retrying a drain (false-positive risk
+            # accepted: over-tripping is cheaper than a silent stuck account).
+            "resource exhausted", "check quota", "resource_exhausted",
+            "not_enough_quota", "no quota",
+        )
+        if any(marker in exc_text for marker in _credits_markers):
+            raise ProviderCreditsError(
+                f"Provider {provider_name}: agy ACP credits failure: {exc}"
+            ) from exc
+        # An auth rejection (revoked/invalid key, unsigned-in session/new) is a
+        # provider credential failure, not a transient internal fault. Classify
+        # it so the breaker counts it and the chain routes around, instead of
+        # silently marking the relay hard-down for a credentials problem that a
+        # re-sign-in would clear.
+        _auth_markers = (
+            "authentication required", "not authenticated", "authentication failed",
+            "not signed in", "invalid or revoked", "has been revoked", "is revoked",
+            "revoked api key", "invalid api key", "unauthorized", "permission",
+            "sign in", "re-authenticate", "reauth",
+        )
+        if any(marker in exc_text for marker in _auth_markers):
+            raise ProviderAuthError(
+                f"Provider {provider_name}: agy ACP auth failure: {exc}"
+            ) from exc
         # Not signed in, binary crashed, protocol mismatch: a provider-side
         # fault the breaker should count and the chain should route around.
         raise ProviderInternalError(
@@ -1062,6 +1104,35 @@ def _agy_openai_body(provider_cfg: dict, body: dict, headers: dict | None,
     detail["prompt_byte_limit"] = prompt_stats["prompt_byte_limit"]
     detail["messages_dropped"] = prompt_stats["messages_dropped"]
     detail["memory_context_stripped"] = prompt_stats["memory_context_stripped"]
+
+    # A credits/funds rejection can also arrive as PROSE inside a completed
+    # turn (a drained account answered "insufficient funds" as a message body)
+    # rather than as an ACP error. Returning that as a 200 success is the exact
+    # invisible-failure the operator saw: the relay recorded success=1, cost=0
+    # while the user got "insufficient funds". Classify it so the breaker trips
+    # and the chain falls through to a funded provider.
+    _turn_text = (turn.text or "").lower()
+    _turn_credits_markers = (
+        "insufficient balance", "balance is insufficient", "balance has insufficient",
+        "insufficient funds", "insufficient credits",
+        "out of credits", "no credits", "payment required", "payment is required",
+        "billing required", "billing is required",
+        "account has been suspended", "upgrade your plan", "out of usage",
+        "quota exceeded",
+        # Documented agy surface (#1684/#2116): RESOURCE_EXHAUSTED (code 429)
+        # "Resource has been exhausted (e.g. check quota)" arrives as PROSE in
+        # the turn body (gy emits "\n⚠ RESOURCE_EXHAUSTED (code 429): …\n" and
+        # still resolves the RPC with stopReason end_turn). Without these the
+        # drained account is returned as a 200 success — the exact invisible
+        # failure CUR-374 exists to kill.
+        "resource exhausted", "check quota", "resource_exhausted",
+        "not_enough_quota", "no quota",
+    )
+    if any(marker in _turn_text for marker in _turn_credits_markers):
+        raise ProviderCreditsError(
+            f"Provider {provider_name}: agy returned a funding error: "
+            f"{(turn.text or '')[:200].strip()}"
+        )
 
     # Translate the tool calls agy asked for into tools THIS caller offered.
     relayed, unmatched = _relay_tool_calls(turn.requested_tool_calls, caller_tools)

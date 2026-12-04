@@ -352,11 +352,16 @@ def test_auth_failure_is_not_mistaken_for_a_model_rejection(tmp_path):
     Observed live on staging 2026-12-01: session/new answered "Authentication
     required" and the first cut retried without the model, reporting
     model_param_accepted=false for a turn that never reached model selection.
+
+    Since CUR-374 the auth rejection is ALSO not swallowed as a success: it
+    surfaces as ProviderAuthError (which trips the circuit breaker and fails the
+    chain over to a funded step), never as a retried model-param rejection and
+    never as a 200.
     """
-    from src.api.exceptions import ProviderInternalError
+    from src.api.exceptions import ProviderAuthError
 
     binary = _fake_agy(tmp_path, _UNAUTHENTICATED_SERVER)
-    with pytest.raises(ProviderInternalError) as exc:
+    with pytest.raises(ProviderAuthError) as exc:
         forward_agy_acp(_provider_cfg(binary), dict(_BODY), read_timeout=10.0)
     assert "Authentication required" in str(exc.value)
 
